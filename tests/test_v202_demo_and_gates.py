@@ -356,3 +356,24 @@ def test_backface_balance_ring_is_its_own_line_and_refuses_a_box(tmp_path):
     assert failed[0]["end_reason"] == "crashed"
     assert "no axisymmetric backface" in failed[0]["failure"]
     assert "step" not in failed[0]
+
+
+def test_demo_families_are_deterministic_and_the_scorer_records_a_row(tmp_path):
+    from meshsolid.demo_parts import FAMILIES, generate, iter_parts, score_parts
+    parts = list(iter_parts(variants=2, seed=3, resolution="low", noise=0.01, tilt_deg=2.0))
+    assert len(parts) == 16
+    assert {p["family"] for p in parts} == set(FAMILIES)
+    again = generate("spur_gear", seed=3, variant=1, noise=0.01, tilt_deg=2.0, resolution="low")
+    match = next(p for p in parts if p["id"] == again["id"])
+    assert (match["mesh"].vertices == again["mesh"].vertices).all()
+    with pytest.raises(KeyError, match="unknown demo family"):
+        generate("not-a-part")
+    subset = list(iter_parts(variants=1, seed=2, resolution="low", noise=0.01, tilt_deg=1.0,
+                             families=("bent_sheet_bracket",)))
+    rows = score_parts(subset, tmp_path)
+    assert rows[0]["family"] == "bent_sheet_bracket"
+    assert rows[0]["end_reason"] in {"ok", "rejected_by_gate", "crashed", "timed_out", "cancelled"}
+    assert "missing_material_pct" in rows[0]
+    if rows[0]["end_reason"] != "ok":
+        assert rows[0]["failing_stage"]
+    assert (tmp_path / "score.json").is_file() and (tmp_path / "score.csv").is_file()
