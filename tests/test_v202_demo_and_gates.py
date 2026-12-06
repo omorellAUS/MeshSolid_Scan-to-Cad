@@ -377,3 +377,41 @@ def test_demo_families_are_deterministic_and_the_scorer_records_a_row(tmp_path):
     if rows[0]["end_reason"] != "ok":
         assert rows[0]["failing_stage"]
     assert (tmp_path / "score.json").is_file() and (tmp_path / "score.csv").is_file()
+
+
+def test_repeat_scan_noise_recovers_sigma_and_rejects_a_missing_file(tmp_path):
+    import numpy as np
+    import trimesh
+    from meshsolid.scan_noise import ScanNoiseError, main as scan_noise_main, repeat_scan_report
+    n, pitch, sigma = 28, 1.0, 0.04
+    xs = np.arange(n) * pitch
+    x, y = np.meshgrid(xs, xs)
+    v = np.stack([x.ravel(), y.ravel(), np.zeros(n * n)], 1)
+    faces = []
+    for j in range(n - 1):
+        for i in range(n - 1):
+            a = j * n + i
+            faces += [(a, a + 1, a + n), (a + 1, a + n + 1, a + n)]
+    base = trimesh.Trimesh(v, np.asarray(faces, int), process=False)
+    base.fix_normals()
+    rng = np.random.default_rng(11)
+    a = base.copy()
+    b = base.copy()
+    a.vertices = np.asarray(a.vertices) + rng.normal(0, sigma, a.vertices.shape) * np.array([0, 0, 1.0])
+    b.vertices = np.asarray(b.vertices) + rng.normal(0, sigma, b.vertices.shape) * np.array([0, 0, 1.0])
+    b.apply_translation([0.2, -0.15, 0.1])
+    report = repeat_scan_report(a, b, part_id="plate-1", v3_baseline_rms=0.08, target_rms=0.03, samples=4000, seed=11)
+    assert report["single_scan_sigma_mm"] == pytest.approx(sigma, rel=0.20)
+    assert report["diff_rms_mm"] == pytest.approx(report["single_scan_sigma_mm"] * np.sqrt(2), rel=1e-6)
+    assert "√2" in report["sqrt2_note"]
+    budget = np.sqrt(max(0.0, 0.03 ** 2 - report["single_scan_sigma_mm"] ** 2))
+    assert report["model_error_budget_mm"] == pytest.approx(budget, abs=1e-6)
+    assert report["variance_reduction_from_v3"]["variance_reduction_mm2"] == pytest.approx(0.08 ** 2 - 0.03 ** 2, abs=1e-8)
+    a.export(tmp_path / "a.stl")
+    b.export(tmp_path / "b.stl")
+    out = tmp_path / "noise.json"
+    assert scan_noise_main([str(tmp_path / "a.stl"), str(tmp_path / "b.stl"), "--out", str(out),
+                            "--part-id", "plate-1", "--target-rms", "0.03", "--samples", "4000", "--seed", "11"]) == 0
+    assert scan_noise_main([str(tmp_path / "missing.stl"), str(tmp_path / "b.stl"), "--out", str(out)]) == 1
+    with pytest.raises(ScanNoiseError, match="positive"):
+        repeat_scan_report(a, b, target_rms=-1)

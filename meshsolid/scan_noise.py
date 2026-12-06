@@ -153,3 +153,173 @@ def flatness(scan, mask):
     r = (P - c) @ n
     return {"n": int(len(P)), "rms": round(float(np.sqrt(np.mean(r ** 2))), 5),
             "pv": round(float(r.max() - r.min()), 5), "p99_abs": round(float(np.percentile(np.abs(r), 99)), 5)}
+
+
+class ScanNoiseError(RuntimeError):
+    """A repeat-scan measurement cannot be made. The message is the user-facing reason."""
+
+
+def _kabsch(P, Q):
+    pc, qc = P.mean(0), Q.mean(0)
+    U, _, Vt = np.linalg.svd((P - pc).T @ (Q - qc))
+    R = (U @ Vt).T
+    if np.linalg.det(R) < 0:
+        Vt = Vt.copy()
+        Vt[-1] *= -1
+        R = (U @ Vt).T
+    return R, qc - R @ pc
+
+
+def align_rigid(source, target, iters=25, sample=6000, seed=0, trim=90.0):
+    """4x4 taking ``source`` vertices onto ``target``. Centroid first, then trimmed ICP."""
+    from scipy.spatial import cKDTree
+    A = np.asarray(getattr(target, "vertices", target), float)
+    B = np.asarray(getattr(source, "vertices", source), float)
+    if len(A) < 10 or len(B) < 10:
+        raise ScanNoiseError("repeat-scan alignment needs two meshes with at least 10 vertices each")
+    rng = np.random.default_rng(seed)
+    if len(A) > sample:
+        A = A[rng.choice(len(A), sample, replace=False)]
+    if len(B) > sample:
+        B = B[rng.choice(len(B), sample, replace=False)]
+    tree = cKDTree(A)
+    R = np.eye(3)
+    t = A.mean(0) - B.mean(0)
+    for _ in range(int(iters)):
+        moved = B @ R.T + t
+        dist, idx = tree.query(moved)
+        keep = dist <= np.percentile(dist, trim)
+        if int(keep.sum()) < 6:
+            break
+        Ri, ti = _kabsch(moved[keep], A[idx[keep]])
+        R = Ri @ R
+        t = Ri @ t + ti
+    T = np.eye(4)
+    T[:3, :3] = R
+    T[:3, 3] = t
+    return T
+
+
+def _signed_surface(scan_a, scan_b, n=8000, seed=0):
+    import trimesh
+    n_vert = len(scan_a.vertices)
+    if n_vert == 0 or len(scan_b.faces) == 0:
+        raise ScanNoiseError("repeat-scan measurement needs two meshes that both have faces")
+    pts = np.asarray(scan_a.vertices, float) if n_vert <= n else trimesh.sample.sample_surface(scan_a, int(n), seed=int(seed))[0]
+    try:
+        closest, dist, tri = trimesh.proximity.closest_point(scan_b, pts)
+    except Exception as exc:
+        raise ScanNoiseError(f"could not measure surface distance: {type(exc).__name__}: {exc}") from exc
+    normals = np.asarray(scan_b.face_normals, float)[np.asarray(tri, int)]
+    signed = np.einsum("ij,ij->i", pts - closest, normals)
+    mag = np.asarray(dist, float)
+    return np.where(signed < 0, -mag, mag)
+
+
+def repeat_scan_report(scan_a, scan_b, *, part_id=None, part_family=None, scanner=None, spray=None,
+                       notes=None, v3_baseline_rms=None, target_rms=0.03, samples=8000, seed=0):
+    """Align two scans of one part. Single-scan noise is σ_diff / √2."""
+    try:
+        target = float(target_rms)
+    except (TypeError, ValueError) as exc:
+        raise ScanNoiseError(f"--target-rms must be a number of mm, got {target_rms!r}") from exc
+    if not np.isfinite(target) or target < 0:
+        raise ScanNoiseError(f"--target-rms must be zero or positive, got {target_rms!r}")
+    moved = scan_b.copy()
+    transform = align_rigid(moved, scan_a, seed=seed, sample=min(int(samples), 8000))
+    moved.apply_transform(transform)
+    signed = _signed_surface(scan_a, moved, n=int(samples), seed=seed)
+    signed = np.asarray(signed, float)
+    signed = signed[np.isfinite(signed)]
+    if signed.size < 10:
+        raise ScanNoiseError("repeat-scan measurement found fewer than 10 finite surface distances")
+    diff_rms = float(np.sqrt(np.mean(signed ** 2)))
+    sigma = diff_rms / np.sqrt(2.0)
+    budget = float(np.sqrt(max(0.0, target ** 2 - sigma ** 2)))
+    report = {
+        "kind": "repeat_scan_noise_floor",
+        "part_id": part_id, "part_family": part_family, "scanner": scanner, "spray": spray, "notes": notes,
+        "n_distances": int(signed.size),
+        "diff_rms_mm": round(diff_rms, 6),
+        "diff_p95_mm": round(float(np.percentile(np.abs(signed), 95)), 6),
+        "diff_median_mm": round(float(np.median(np.abs(signed))), 6),
+        "diff_signed_mean_mm": round(float(np.mean(signed)), 6),
+        "single_scan_sigma_mm": round(sigma, 6),
+        "sqrt2_note": "single-scan noise σ = σ_diff / √2 because two independent scans add variances",
+        "target_rms_mm": target,
+        "model_error_budget_mm": round(budget, 6),
+        "model_error_budget_note": "sqrt(max(0, target_rms^2 - single_scan_sigma^2))",
+        "alignment_translation_mm": [round(float(x), 6) for x in transform[:3, 3]],
+    }
+    if v3_baseline_rms is not None:
+        base = float(v3_baseline_rms)
+        report["v3_baseline_rms_mm"] = base
+        report["variance_reduction_from_v3"] = {
+            "v3_baseline_variance_mm2": round(base ** 2, 8),
+            "target_variance_mm2": round(target ** 2, 8),
+            "variance_reduction_mm2": round(max(0.0, base ** 2 - target ** 2), 8),
+            "reduction_ratio": None if target <= 0 else round((base ** 2) / (target ** 2), 4),
+            "note": "Variance (mm^2) the model must shed to move from the v3 baseline RMS to the target RMS.",
+        }
+    else:
+        report["v3_baseline_rms_mm"] = None
+        report["variance_reduction_from_v3"] = None
+    return report
+
+
+def _load_scan(path):
+    import trimesh
+    from pathlib import Path
+    p = Path(path)
+    if not p.is_file():
+        raise ScanNoiseError(f"scan file not found: {p}")
+    try:
+        mesh = trimesh.load(p, force="mesh", process=False)
+    except Exception as exc:
+        raise ScanNoiseError(f"could not read {p}: {type(exc).__name__}: {exc}") from exc
+    if mesh is None or len(getattr(mesh, "faces", [])) == 0:
+        raise ScanNoiseError(f"{p} has no triangles")
+    return mesh
+
+
+def main(argv=None):
+    """``python -m meshsolid.scan_noise scan_a.stl scan_b.stl --out report.json``."""
+    import argparse
+    import json
+    import sys
+    from pathlib import Path
+    ap = argparse.ArgumentParser(prog="python -m meshsolid.scan_noise",
+                                 description="Repeat-scan noise floor. Single-scan σ = σ_diff / √2.")
+    ap.add_argument("scan_a")
+    ap.add_argument("scan_b")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--part-id", default=None)
+    ap.add_argument("--part-family", default=None)
+    ap.add_argument("--scanner", default=None)
+    ap.add_argument("--spray", default=None)
+    ap.add_argument("--notes", default=None)
+    ap.add_argument("--v3-baseline-rms", type=float, default=None)
+    ap.add_argument("--target-rms", type=float, default=0.03)
+    ap.add_argument("--samples", type=int, default=8000)
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args(argv)
+    try:
+        report = repeat_scan_report(
+            _load_scan(args.scan_a), _load_scan(args.scan_b),
+            part_id=args.part_id, part_family=args.part_family, scanner=args.scanner,
+            spray=args.spray, notes=args.notes, v3_baseline_rms=args.v3_baseline_rms,
+            target_rms=args.target_rms, samples=args.samples, seed=args.seed)
+    except ScanNoiseError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    path = Path(args.out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, indent=2))
+    print(f"diff rms {report['diff_rms_mm']:.4f} mm   single-scan σ {report['single_scan_sigma_mm']:.4f} mm "
+          f"(σ_diff/√2)   model-error budget {report['model_error_budget_mm']:.4f} mm")
+    return 0
+
+
+if __name__ == "__main__":
+    import sys as _sys
+    raise SystemExit(main())
