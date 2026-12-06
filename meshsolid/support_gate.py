@@ -20,6 +20,51 @@ from scipy.spatial import cKDTree
 DEFAULTS = {"support_mm": 0.2, "boundary_margin_mm": 1.5, "max_unsupported_pct": 0.5, "n_samples": 200000,
             "patch_link_mm": 2.0}
 
+# missing_material_pct is the percentage of the solid surface the scan does not
+# back beyond the support tolerance (unsupported_pct). Samples next to an open
+# scan boundary, and samples on an excluded or hand-entered feature, are left
+# out. It is unbacked solid, not extra stock on the scan.
+MISSING_MATERIAL_DOC = (
+    "missing_material_pct is the percentage of the solid surface that the scan does not "
+    "back beyond the support tolerance (support_gate unsupported_pct). Samples next to an "
+    "open scan boundary and samples on an excluded or hand-entered feature are left out. "
+    "It is unbacked solid: material the solid claims that the scan does not support."
+)
+
+
+def missing_material_pct(gate):
+    """Unbacked-solid percentage, or None when the support gate did not produce one."""
+    if not isinstance(gate, dict) or "unsupported_pct" not in gate:
+        return None
+    try:
+        value = float(gate["unsupported_pct"])
+    except (TypeError, ValueError):
+        return None
+    if value != value:
+        return None
+    return value
+
+
+def attach_missing_material(rep, gate=None):
+    """Put ``missing_material_pct`` on an engine or Metrology report. Always sets the key."""
+    if not isinstance(rep, dict):
+        raise TypeError("report must be a dict")
+    src = gate
+    if src is None:
+        src = (rep.get("deviation") or {}).get("solid_to_scan_gate") if isinstance(rep.get("deviation"), dict) else None
+    if src is None and isinstance(rep.get("stats"), dict):
+        src = rep["stats"].get("solid_to_scan_gate")
+    pct = missing_material_pct(src)
+    rep["missing_material_pct"] = pct
+    rep["missing_material_definition"] = MISSING_MATERIAL_DOC
+    if isinstance(rep.get("deviation"), dict):
+        rep["deviation"]["missing_material_pct"] = pct
+    if isinstance(rep.get("stats"), dict):
+        rep["stats"]["missing_material_pct"] = pct
+    if isinstance(rep.get("verdict"), dict):
+        rep["verdict"]["missing_material_pct"] = pct
+    return pct
+
 
 def scan_boundary_vertices(scan):
     """Vertex indices on open boundary edges (edges used by one face)."""

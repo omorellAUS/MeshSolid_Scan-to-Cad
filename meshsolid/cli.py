@@ -123,8 +123,12 @@ def main(argv=None):
     ap.add_argument("--deviation-ply", help="write colour-mapped deviation PLY")
     ap.add_argument("--preview", help="write preview PNG (input | solid | deviation)")
     ap.add_argument("--tol", type=float, default=None, help="fit tolerance mm (default: auto from noise estimate)")
-    ap.add_argument("--accuracy", choices=["machined", "printed"], default=None,
-                    help="deviation gate class: machined=1.5/3*tol (default); printed=0.05/0.10 mm absolute for FDM/SLA drone parts. The mesh classifier does not set or tighten this gate.")
+    ap.add_argument("--accuracy", choices=["machined", "printed", "organic", "rough_scan"], default=None,
+                    help="fixed deviation gate class (provisional 2.0.2 constants, not recomputed from the mesh): "
+                         "machined=0.020/0.040 mm (default; the auto 0.009 mm machined limit is retired), "
+                         "printed=0.050/0.100 mm, organic=0.100/0.200 mm, rough_scan=0.250/0.500 mm. "
+                         "A class miss is rejected. Blade-scatter cannot override it. "
+                         "The mesh classifier does not set or tighten this gate.")
     ap.add_argument("--mesh-source", choices=["scan", "cad_export"], default=None,
                     help="declared mesh source. Overrides parts.csv. The classifier is only a cross-check.")
     ap.add_argument("--parts", default=None, help="parts.csv; the source column for this mesh hash is authoritative")
