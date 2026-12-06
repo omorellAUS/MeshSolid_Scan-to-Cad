@@ -5,7 +5,7 @@ flags against the engine's --help.  Nothing here invents engine behaviour: a par
 engine's existing recognisers on/off and picks the accuracy class."""
 from __future__ import annotations
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 
 # id, label, tooltip, engine options
 PART_TYPES = [
