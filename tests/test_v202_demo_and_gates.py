@@ -219,3 +219,103 @@ def test_stats_table_wraps_rule_and_engine_limit_inside_the_cells():
             for line in row[1].split("\n"):
                 assert len(line) <= 70
     plt.close(fig)
+
+
+def _cylinder_with_chamfer():
+    import numpy as np
+    import trimesh
+    R, H, nt = 20.0, 12.0, 36
+    V, F = [], []
+
+    def add(p):
+        V.append(tuple(p))
+        return len(V) - 1
+
+    rings = []
+    for k in range(6):
+        z = H * k / 5
+        rings.append([add((R * np.cos(2 * np.pi * i / nt), R * np.sin(2 * np.pi * i / nt), z)) for i in range(nt)])
+    for k in range(5):
+        for i in range(nt):
+            a, b = rings[k][i], rings[k][(i + 1) % nt]
+            c, d = rings[k + 1][i], rings[k + 1][(i + 1) % nt]
+            F.append((a, b, c))
+            F.append((b, d, c))
+
+    def cap(z, outward, rmax):
+        center = add((0, 0, z))
+        prev = None
+        for r in np.linspace(0, rmax, 5)[1:]:
+            row = [add((r * np.cos(2 * np.pi * i / nt), r * np.sin(2 * np.pi * i / nt), z)) for i in range(nt)]
+            for i in range(nt):
+                c, d = row[i], row[(i + 1) % nt]
+                if prev is None:
+                    F.append((center, c, d) if outward else (center, d, c))
+                else:
+                    a, b = prev[i], prev[(i + 1) % nt]
+                    if outward:
+                        F.append((a, c, b))
+                        F.append((b, c, d))
+                    else:
+                        F.append((a, b, c))
+                        F.append((b, d, c))
+            prev = row
+        return prev
+
+    cap(0.0, False, R)
+    # The rotation axis often points -Z, so the high-z cap is the back face.
+    inner = cap(H, True, R - 1.2)
+    # Steep chamfer, still within 3 mm of the flat back face, so its normal is not axial.
+    outer = [add((R * np.cos(2 * np.pi * i / nt), R * np.sin(2 * np.pi * i / nt), H - 1.5)) for i in range(nt)]
+    for i in range(nt):
+        a, b = inner[i], inner[(i + 1) % nt]
+        c, d = outer[i], outer[(i + 1) % nt]
+        F.append((a, c, b))
+        F.append((b, c, d))
+    mesh = trimesh.Trimesh(np.asarray(V, float), np.asarray(F, int), process=False)
+    if mesh.volume < 0:
+        mesh.invert()
+    return mesh
+
+
+def test_whole_zone_exclude_includes_the_chamfer_and_skips_the_5pct_cap(tmp_path):
+    import numpy as np
+    import trimesh
+    from meshsolid.metrology import classify_zones, run, zone_membership_mask
+    part = _cylinder_with_chamfer()
+    zones, kind, _note = classify_zones(part, part)
+    assert kind == "impeller"
+    mask, _zk, _n = zone_membership_mask(part, part, "backface")
+    P = np.asarray(part.vertices, float)
+    r = np.linalg.norm(P[:, :2], axis=1)
+    chamfer = (np.abs(P[:, 2] - 10.5) < 0.2) & (r > 19)
+    assert chamfer.any()
+    assert int((chamfer & (zones == "backface")).sum()) == 0
+    assert int((chamfer & mask).sum()) == int(chamfer.sum())
+    part.export(tmp_path / "scan.stl")
+    part.export(tmp_path / "solid.stl")
+    rep = run(tmp_path / "scan.stl", tmp_path / "solid.stl", tmp_path / "out", device="cpu",
+              align=False, pdf=False, do_map=False, do_zones=False, do_histogram=False,
+              do_section=False, n_probes=1, auto_exclude_2mm=False, exclude_zones=["backface"])
+    rows = rep["stats"]["zone_exclusions"]
+    assert rows and rows[0]["zone"] == "backface"
+    assert rows[0]["n_points"] >= int(mask.sum())
+    assert "not counted" in rows[0]["line"] or "not in the 5" in rows[0]["line"]
+    assert rep["stats"]["pct_excluded"] <= 5.0
+    assert rep["stats"]["excluded_over_5pct"] is False
+    assert rep["stats"]["spec_metrics"]["n_zone_excluded"] == rows[0]["n_points"]
+    # a zone name that matches nothing is reported with a zero count, not a crash
+    empty = run(tmp_path / "scan.stl", tmp_path / "solid.stl", tmp_path / "empty", device="cpu",
+                align=False, pdf=False, do_map=False, do_zones=False, do_histogram=False,
+                do_section=False, n_probes=1, auto_exclude_2mm=False, exclude_zones=["blades"])
+    assert empty["stats"]["zone_exclusions"][0]["n_points"] == 0
+    box = trimesh.creation.box(extents=(30, 20, 10))
+    with pytest.raises(ValueError, match="not recognised"):
+        zone_membership_mask(box, box, "backface")
+    with pytest.raises(ValueError, match="unknown zone"):
+        zone_membership_mask(part, part, "nope")
+    bare = part.copy()
+    bare.vertices = bare.vertices[:0]
+    bare.faces = bare.faces[:0]
+    with pytest.raises(ValueError, match="no vertices"):
+        zone_membership_mask(bare, part, "backface")

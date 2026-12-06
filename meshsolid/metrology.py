@@ -441,6 +441,41 @@ def classify_zones(scan, solid_tm, kind="auto"):
     return None, "none", "part was not recognised as an impeller or gear; per-zone stats were skipped"
 
 
+KNOWN_ZONES = ("backface", "frontface", "bore", "blades", "hub", "flank", "tip", "end_face")
+
+
+def zone_membership_mask(scan, solid_tm, zone_name, kind="auto"):
+    """Vertices that belong to a geometric zone, including the rim, step, and chamfer beside it.
+
+    Nearest-B-rep-face selection misses those neighbours. Membership starts from
+    ``classify_zones`` and, for an end face, also takes vertices within 3 mm of that
+    face that still sit in the same axial end slab.
+    """
+    name = str(zone_name or "").strip().lower()
+    if name not in KNOWN_ZONES:
+        raise ValueError(f"unknown zone {zone_name!r}; expected one of {', '.join(KNOWN_ZONES)}")
+    if scan is None or len(getattr(scan, "vertices", [])) == 0 or len(getattr(scan, "faces", [])) == 0:
+        raise ValueError(f"cannot exclude zone {name!r}: the scan has no vertices or faces")
+    if solid_tm is None or len(getattr(solid_tm, "faces", [])) == 0:
+        raise ValueError(f"cannot exclude zone {name!r}: the solid has no faces")
+    zones, zkind, note = classify_zones(scan, solid_tm, kind=kind)
+    if zones is None or zkind in (None, "none"):
+        raise ValueError(
+            f"cannot exclude zone {name!r}: the part was not recognised as an impeller or a gear ({note})")
+    base = np.asarray(zones == name, bool)
+    if name in ("backface", "frontface") and base.any():
+        from scipy.spatial import cKDTree
+        P = np.asarray(scan.vertices, float)
+        c, u = rotation_axis(solid_tm)
+        z = (P - c) @ u
+        zlo, zhi = float(np.percentile(z, 2)), float(np.percentile(z, 98))
+        span = max(zhi - zlo, 1e-6)
+        slab = z < zlo + 0.15 * span if name == "backface" else z > zhi - 0.15 * span
+        near = cKDTree(P[base]).query(P, distance_upper_bound=3.0)[0] < np.inf
+        base = base | (near & slab)
+    return base, zkind, note
+
+
 def worst_probes(scan, dv, n=10, excluded=None, extra_points=None, cap=None):
     """Auto-label the N worst |deviation| vertices (true values: points beyond the outlier cap are
     included and marked), plus any typed-in coordinates (closest vertex)."""
@@ -877,7 +912,7 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
         accept_pct=95.0, meta=None, pdf=True, cap_rgb=CAP_RGB, exclude_mask=None,
         exclude_mask_reason="external vertex mask", keep_arrays=False, ang=0.1, align_method="v2",
         n_fold=None, align_T0=None, align_min_points=None, auto_exclude_2mm=True,
-        spec_version="v3", balance_caps=None):
+        spec_version="v3", balance_caps=None, exclude_zones=()):
     """meta: report header strings (title, part_name, operator). zones_text: typed exclusion zones.
     exclude_faces: STL files (mm) of solid faces to disregard. convert_report: the MeshSolid conversion
     report that built the solid (found beside the STEP when omitted); hand-entered features in it are
@@ -1103,6 +1138,30 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
                        label=flabel)
         rec["category"] = "user_face"
         rec["counted_against"] = "not the 5 % exclusion cap"
+    zone_exclude_mask = np.zeros(len(dv), bool)
+    zone_rows = []
+    for raw_name in exclude_zones or []:
+        mask, zkind, znote = zone_membership_mask(work, solid_tm, raw_name)
+        zone_exclude_mask |= np.asarray(mask, bool)
+        n_z = int(np.asarray(mask).sum())
+        pct_z = 100.0 * n_z / max(len(dv), 1)
+        label = f"zone {str(raw_name).strip().lower()}"
+        detail = (f"{label} by geometric membership ({zkind}): {znote}. "
+                  f"{n_z} vertices, including the rim, step, and chamfer beside the face.")
+        if n_z == 0:
+            detail += " No vertex fell in this zone."
+        rec = _exclude(mask, "zone membership", detail, label=label)
+        rec["category"] = "zone"
+        rec["counted_against"] = "not the 5 % exclusion cap"
+        zone_rows.append({
+            "zone": str(raw_name).strip().lower(),
+            "n_points": n_z,
+            "pct_of_scan": round(pct_z, 4),
+            "kind": zkind,
+            "counted_against": "not the 5 % exclusion cap",
+            "line": (f"zone {str(raw_name).strip().lower()}: {n_z} points ({pct_z:.2f} % of the scan); "
+                     "not counted in the 5 % exclusion cap"),
+        })
     for k, z in enumerate(X.parse_zones(zones_text)):
         _exclude(X.zone_mask(work.vertices, z), "typed zone", X.zone_text(z), label=f"typed zone {k + 1} ({z['type']})")
     if exclude_mask is not None:
@@ -1259,7 +1318,8 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
         _cap_v = beyond_cap if cap is not None else (~face_zone_excluded & (np.abs(dv) > _spec["outlier_cap"]["cap_mm"]))
         sm = _metrics(dv, face_zone_excluded, _cap_v, tol=pass_tol,
                       balance_excluded=balance_vertex_mask if spec_version == "v3" else None,
-                      user_excluded=user_face_mask if spec_version == "v3" else None)
+                      user_excluded=user_face_mask if spec_version == "v3" else None,
+                      zone_excluded=zone_exclude_mask if spec_version == "v3" else None)
         if spec_version == "v3":
             try:
                 _crep_ex = json.loads(Path(conv).read_text()) if conv else {}
@@ -1339,6 +1399,7 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
                          + (f", {len(exclude_faces or [])} face selection(s)" if exclude_faces else "")
                          + "; not counted in the 5 % exclusion cap"),
             }
+            st["zone_exclusions"] = zone_rows
         st["excluded_breakdown"] = [{k: e[k] for k in ("reason", "label", "n", "n_new", "pct_of_scan")}
                                     for e in not_inspected]
         by_reason = {}
@@ -1580,6 +1641,10 @@ def main(argv=None):
     ap.add_argument("--no-section-plot", action="store_true")
     ap.add_argument("--zones", default="", help="typed exclusion zones: 'box(x0,y0,z0,x1,y1,z1); cyl(px,py,pz,dx,dy,dz,r[,t0,t1])'")
     ap.add_argument("--exclude-faces", action="append", default=[], help="STL (mm) of solid faces to disregard (repeatable)")
+    ap.add_argument("--exclude-zone", action="append", default=[],
+                    help="exclude a whole geometric zone (backface, frontface, bore, blades, hub, flank, tip, end_face); "
+                         "repeatable. Rim, step, and chamfer vertices in that zone are included. "
+                         "Not counted in the 5%% exclusion cap.")
     ap.add_argument("--convert-report", default=None, help="MeshSolid conversion report of the solid (default: beside the STEP)")
     ap.add_argument("--no-auto-exclude", action="store_true", help="inspect hand-entered features too")
     ap.add_argument("--no-auto-exclude-2mm", action="store_true",
@@ -1612,8 +1677,12 @@ def main(argv=None):
         print(e, file=sys.stderr)
         return 2
     from .power import keep_awake
-    with keep_awake():          # Windows: no system sleep while Metrology runs
-        return _main_run(a, scan, solid, tags)
+    try:
+        with keep_awake():          # Windows: no system sleep while Metrology runs
+            return _main_run(a, scan, solid, tags)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
 
 
 def _main_run(a, scan, solid, tags):
@@ -1624,6 +1693,7 @@ def _main_run(a, scan, solid, tags):
               section=None if a.no_section_plot else a.section,
               do_map=not a.no_map, do_zones=not a.no_zones, do_histogram=not a.no_histogram,
               do_section=not a.no_section_plot, zones_text=a.zones, exclude_faces=a.exclude_faces,
+              exclude_zones=a.exclude_zone,
               convert_report=a.convert_report, auto_exclude=not a.no_auto_exclude,
               auto_exclude_2mm=not a.no_auto_exclude_2mm, accept_pct=a.accept_pct,
               spec_version=a.spec,
