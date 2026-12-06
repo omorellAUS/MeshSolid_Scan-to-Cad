@@ -123,20 +123,31 @@ def _q(a, p):
     return float(np.percentile(a, p)) if a.size else float("nan")
 
 
-def metrics(dv, excluded, beyond_cap, tol=None, balance_excluded=None):
+def metrics(dv, excluded, beyond_cap, tol=None, balance_excluded=None, user_excluded=None,
+            zone_excluded=None):
     """Spec numbers from per-vertex signed deviations.
 
     dv: signed deviation per scan vertex (mm). excluded: bool mask of vertices removed by a NAMED reason
     (not the cap). beyond_cap: bool mask of |d| > cap among the inspected. balance_excluded: vertices that
-    are balance cuts. They stay out of the inspected set and out of pct_excluded (spec v3)."""
+    are balance cuts. user_excluded: faces the user selected. zone_excluded: a whole geometric zone the
+    user asked to drop. All three stay out of the inspected set and out of pct_excluded (spec v3)."""
     tol = float(SPEC["pass"]["tol_mm"] if tol is None else tol)
     dv = np.asarray(dv, float)
     excluded = np.asarray(excluded, bool)
-    if balance_excluded is not None:
-        bal = np.asarray(balance_excluded, bool)
-        excluded = excluded | bal
-    else:
-        bal = np.zeros(len(dv), bool)
+    n = len(dv)
+
+    def _mask(src):
+        if src is None:
+            return np.zeros(n, bool)
+        arr = np.asarray(src, bool)
+        if arr.shape != (n,):
+            raise ValueError(f"exclusion mask has shape {arr.shape}, scan has {n} vertices")
+        return arr
+
+    bal = _mask(balance_excluded)
+    user = _mask(user_excluded)
+    zone = _mask(zone_excluded)
+    excluded = excluded | bal | user | zone
     beyond_cap = np.asarray(beyond_cap, bool) & ~excluded
     insp = ~excluded
     d = dv[insp]
@@ -146,12 +157,16 @@ def metrics(dv, excluded, beyond_cap, tol=None, balance_excluded=None):
     n_cap = int(beyond_cap.sum())
     kept = insp & ~beyond_cap
     dk = dv[kept]
-    general = excluded & ~bal
+    general = excluded & ~bal & ~user & ~zone
     out = {
         "n_scan": n_scan, "n_inspected": n_insp, "n_excluded": int(general.sum()),
         "n_balance_cuts": int((excluded & bal).sum()),
+        "n_user_face": int((excluded & user).sum()),
+        "n_zone_excluded": int((excluded & zone).sum()),
         "pct_excluded": round(100.0 * float(general.sum()) / max(n_scan, 1), 4),
         "pct_balance_cuts": round(100.0 * float((excluded & bal).sum()) / max(n_scan, 1), 4),
+        "pct_user_face": round(100.0 * float((excluded & user).sum()) / max(n_scan, 1), 4),
+        "pct_zone_excluded": round(100.0 * float((excluded & zone).sum()) / max(n_scan, 1), 4),
         "capped_count": n_cap, "pct_capped": round(100.0 * n_cap / max(n_insp, 1), 4),
         "rms_uncapped": round(float(np.sqrt(np.mean(d * d))), 5) if d.size else None,
         "mean_signed": round(float(np.mean(d)), 5) if d.size else None,

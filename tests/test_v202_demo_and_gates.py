@@ -76,3 +76,146 @@ def test_missing_material_pct_is_the_unbacked_solid_percentage():
     assert empty["missing_material_pct"] is None
     with pytest.raises(TypeError):
         attach_missing_material([])
+
+
+def _disc_with_cuts():
+    """Dense disc with four pockets. Spacing stays under the 1.2 mm balance-cut link."""
+    R, H, nr, nt = 36.0, 8.0, 46, 180
+    import numpy as np
+    import trimesh
+    V, F = [], []
+
+    def add(p):
+        V.append(p)
+        return len(V) - 1
+
+    bot = [add((R * np.cos(2 * np.pi * i / nt), R * np.sin(2 * np.pi * i / nt), 0.0)) for i in range(nt)]
+    top = [add((R * np.cos(2 * np.pi * i / nt), R * np.sin(2 * np.pi * i / nt), H)) for i in range(nt)]
+    for i in range(nt):
+        a, b = bot[i], bot[(i + 1) % nt]
+        c, d = top[i], top[(i + 1) % nt]
+        F.append((a, b, c))
+        F.append((b, d, c))
+
+    def cap(z, outward):
+        center = add((0.0, 0.0, z))
+        prev = None
+        for r in np.linspace(0, R, nr)[1:]:
+            row = [add((r * np.cos(2 * np.pi * i / nt), r * np.sin(2 * np.pi * i / nt), z)) for i in range(nt)]
+            for i in range(nt):
+                c, d = row[i], row[(i + 1) % nt]
+                if prev is None:
+                    F.append((center, c, d) if outward else (center, d, c))
+                else:
+                    a, b = prev[i], prev[(i + 1) % nt]
+                    if outward:
+                        F.append((a, c, b))
+                        F.append((b, c, d))
+                    else:
+                        F.append((a, b, c))
+                        F.append((b, d, c))
+            prev = row
+
+    cap(H, True)
+    cap(0.0, False)
+    solid = trimesh.Trimesh(np.asarray(V, float), np.asarray(F, int), process=False)
+    if solid.volume < 0:
+        solid.invert()
+    scan = solid.copy()
+    verts = np.array(scan.vertices, float)
+    for k in range(4):
+        ang = np.radians(5 + 90 * k)
+        centre = np.array([27 * np.cos(ang), 27 * np.sin(ang)])
+        sel = (np.linalg.norm(verts[:, :2] - centre, axis=1) < 3.6) & (verts[:, 2] > 7.5)
+        verts[sel, 2] -= 0.9
+    scan.vertices = verts
+    return solid, scan
+
+
+def test_standalone_metrology_detects_balance_cuts_without_engine_metadata(tmp_path):
+    from meshsolid.exclusions import standalone_balance_cuts
+    from meshsolid.metrology import rotation_axis, run, signed_distances
+    solid, scan = _disc_with_cuts()
+    axis = rotation_axis(solid)
+    dv, *_ = signed_distances(scan, solid)
+    found = standalone_balance_cuts(scan, solid, dv, axis[0], axis[1], n_model=25000)
+    assert found["decision"]["balance_cuts"]["count"] == 4
+    assert int(found["vertex_mask"].sum()) > 0
+    solid.export(tmp_path / "solid.stl")
+    scan.export(tmp_path / "scan.stl")
+    rep = run(tmp_path / "scan.stl", tmp_path / "solid.stl", tmp_path / "metro", device="cpu",
+              align=False, pdf=False, do_map=False, do_zones=False, do_histogram=False,
+              do_section=False, n_probes=1, auto_exclude_2mm=False, spec_version="v3")
+    assert (rep["stats"].get("balance_cuts") or {}).get("count") == 4
+    assert rep["stats"]["spec_metrics"]["n_balance_cuts"] > 0
+    assert rep.get("convert_report") in (None, "")
+    assert any(e.get("reason") == "balance cut" for e in rep["not_inspected"])
+    assert "missing_material_pct" in rep
+    empty = solid.copy()
+    empty.vertices = empty.vertices[:0]
+    empty.faces = empty.faces[:0]
+    with pytest.raises(ValueError, match="faces"):
+        standalone_balance_cuts(empty, empty, dv[:0], axis[0], axis[1])
+
+
+def test_user_face_exclusion_is_not_in_the_5pct_cap(tmp_path):
+    import trimesh
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from meshsolid.metrology import run
+    from meshsolid.occ_util import write_step
+    write_step(BRepPrimAPI_MakeBox(20.0, 20.0, 20.0).Shape(), str(tmp_path / "box.step"))
+    scan = trimesh.creation.box(extents=(20.0, 20.0, 20.0)).subdivide().subdivide()
+    scan.apply_translation([10, 10, 10])
+    scan.vertices[scan.vertices[:, 2] > 19.5, 2] += 0.8
+    scan.export(tmp_path / "scan.stl")
+    top = trimesh.Trimesh([[0, 0, 20], [20, 0, 20], [20, 20, 20], [0, 20, 20]], [[0, 1, 2], [0, 2, 3]])
+    top.export(tmp_path / "faces.stl")
+    rep = run(tmp_path / "scan.stl", tmp_path / "box.step", tmp_path / "out", device="cpu", align=False,
+              pdf=False, do_map=False, do_zones=False, do_histogram=False, do_section=False, n_probes=1,
+              auto_exclude_2mm=False, exclude_faces=[tmp_path / "faces.stl"], spec_version="v3")
+    chosen = [e for e in rep["not_inspected"] if e["reason"] == "user face selection"]
+    assert chosen and chosen[0]["n"] > 0
+    uf = rep["stats"]["user_face_exclusions"]
+    assert uf["n_points"] == chosen[0]["n"]
+    assert uf["pct_of_scan"] > 5.0
+    assert "not counted" in uf["line"] or "not in the 5" in uf["line"]
+    assert rep["stats"]["pct_excluded"] <= 5.0
+    assert rep["stats"]["excluded_over_5pct"] is False
+    assert "13.9" not in str(rep["stats"].get("result_label") or "")
+    assert rep["stats"]["spec_metrics"]["n_user_face"] == uf["n_points"]
+    with pytest.raises(ValueError, match="cannot read face selection"):
+        run(tmp_path / "scan.stl", tmp_path / "box.step", tmp_path / "bad", device="cpu", align=False,
+            pdf=False, do_map=False, do_zones=False, do_histogram=False, do_section=False, n_probes=1,
+            auto_exclude_2mm=False, exclude_faces=[tmp_path / "missing-face.stl"], spec_version="v3")
+
+
+def test_stats_table_wraps_rule_and_engine_limit_inside_the_cells():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from meshsolid.metrology_pdf import draw_stats_table
+    long = ("rms <= 0.03 mm, >= 90 % within the band with beyond-cap points counted as failures, "
+            "<= 5 % excluded, and the engine-limit rule repeats so the cell would overflow. ") * 4
+    rows = [
+        ["rule", long],
+        ["engine-limit", "FAIL · 13.9 % excluded > 5 %  " + long],
+        ["rms uncapped", "0.0123 mm"],
+    ]
+    fig, ax = plt.subplots(figsize=(7.2, 3.2), dpi=100)
+    wrapped, artists = draw_stats_table(ax, rows, [0.34, 0.66], fontsize=9)
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    flat = [cell for row in wrapped for cell in row]
+    for (text, rect), src in zip(artists, flat):
+        if src in {"rms uncapped", "0.0123 mm"}:
+            continue
+        tb = text.get_window_extent(renderer)
+        rb = rect.get_window_extent(renderer)
+        assert tb.x1 <= rb.x1 + 2.0
+        assert tb.x0 >= rb.x0 - 2.0
+    for row in wrapped:
+        if str(row[0]).strip().lower() in {"rule", "engine-limit"}:
+            assert "\n" in row[1]
+            for line in row[1].split("\n"):
+                assert len(line) <= 70
+    plt.close(fig)

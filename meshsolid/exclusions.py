@@ -297,3 +297,60 @@ def mask_on_cylinders(points, zones):
             on = on & (along >= float(span[0])) & (along <= float(span[1]))
         out |= on
     return out
+
+
+def report_has_balance_cuts(rep):
+    """True when a conversion report already lists balance cuts for the shared policy."""
+    return any(it.get("category") == "balance_cut" for it in items_from_report(rep))
+
+
+def standalone_balance_cuts(scan, solid_tm, dv, axis_point, axis_dir, caps=None, n_model=None):
+    """Balance cuts from the scan and the solid, with no engine face-feature list.
+
+    Uses ``balance.detect_on_build`` and then ``apply_policy``. A solid with no
+    balance-plane pair returns zero cuts; that is not an error.
+    """
+    from .balance import detect, detect_on_build
+    if scan is None or solid_tm is None or getattr(scan, "vertices", None) is None:
+        raise ValueError("standalone balance-cut detection needs a scan mesh and a solid mesh")
+    n_scan = int(len(np.asarray(scan.vertices)))
+    if n_scan == 0 or len(getattr(solid_tm, "faces", [])) == 0:
+        raise ValueError("standalone balance-cut detection needs a scan and a solid that both have faces")
+    faces = getattr(solid_tm, "faces", None)
+    n_faces = 0 if faces is None else int(len(faces))
+    if n_model is None:
+        n_model = int(min(400_000, max(12_000, 40 * max(n_faces, 1))))
+    try:
+        bal, _fmask = detect_on_build(
+            scan, solid_tm, np.asarray(dv, float),
+            np.asarray(axis_point, float), np.asarray(axis_dir, float), n_model=int(n_model))
+    except (ValueError, IndexError):
+        bal = {"count": 0, "by_plane": {"back": {"count": 0, "cuts": []},
+                                        "front": {"count": 0, "cuts": []}},
+               "skipped": "no balance-plane pair on this solid"}
+        detect.last_cut_masks = []
+        detect.last_cut_records = []
+    masks = [np.asarray(m, bool) for m in (getattr(detect, "last_cut_masks", None) or [])]
+    records = list(getattr(detect, "last_cut_records", None) or [])
+    items, paired = [], []
+    for i, mask in enumerate(masks):
+        if mask.shape != (n_scan,):
+            continue
+        rec = records[i] if i < len(records) else {}
+        item = {
+            "id": i,
+            "category": "balance_cut",
+            "n": int(mask.sum()),
+            "area_mm2": float(rec.get("area_mm2") or 0.0),
+            "depth_mm": float(rec.get("depth_max_mm") or rec.get("depth_mm") or 0.0),
+            "label": f"balance cut {rec.get('plane')} @ {rec.get('angle_deg')}°",
+        }
+        items.append(item)
+        paired.append((item, mask))
+    decision = apply_policy(items, n_scan, caps=caps)
+    vertex_mask = np.zeros(n_scan, bool)
+    for mask in masks:
+        if mask.shape == (n_scan,):
+            vertex_mask |= mask
+    return {"balance": bal, "decision": decision, "masks": paired, "vertex_mask": vertex_mask,
+            "source": "standalone detect_on_build + exclusions.apply_policy"}

@@ -763,38 +763,18 @@ def render_report(out_dir, mesh, rgb, dv, bands, stats, pass_tol, vmin, vmax, hi
         axh.axis("off")
 
     axt = fig.add_subplot(gs[3, 0])
-    axt.axis("off")
     axt.set_title("statistics", fontsize=14, loc="left")
     rows = []
     if stats:
-        rows = [
-            ["verdict (target)", stats.get("result_label") or stats.get("result", "—")],
-            ["  rule", "rms ≤ 0.03, ≥ 90 % in band (cap = fail), ≤ 5 % excl."],
-            ["engine-limit (1.0.1)", (stats.get("result_engine_limit_label") or "—")
-             + f"  (≥ {stats.get('accept_pct', 95):g} % in band)"],
-            ["rms uncapped / in-band v1", f"{(stats.get('spec_metrics') or {}).get('rms_uncapped', float('nan')):.4f} mm / "
-                                          f"{(stats.get('spec_metrics') or {}).get('pass_pct_v1', float('nan')):.2f} %"],
-            ["rms", f"{stats['rms']:.4f} mm"],
-            ["mean (signed)", f"{stats['mean']:+.4f} mm"],
-            ["p95 |d|", f"{stats['p95']:.4f} mm"],
-            ["max + / − (inspected)", f"{stats['max_plus']:+.3f} / {stats['max_minus']:+.3f} mm"],
-            ["within ±{0:g} mm".format(pass_tol), f"{stats.get('within_pass_pct', 0):.2f} %"],
-        ]
-        if stats.get("cap_mm"):
-            rows += [["true max + / −", f"{stats['true_max_plus']:+.3f} / {stats['true_max_minus']:+.3f} mm"],
-                     [f"beyond cap |d|>{stats['cap_mm']:g}", f"{stats['n_beyond_cap']:,} ({stats['pct_beyond_cap']:.2f} %)"]]
-        rows += [
-            ["vertices used / excl.", f"{stats.get('n', 0):,} / {stats.get('n_excluded', 0):,}"],
-        ]
+        from .metrology_pdf import statistics_rows
+        rows = statistics_rows(stats, pass_tol)
     if zones:
         for z, s_ in zones.items():
             if s_:
                 rows.append([f"zone {z}", f"rms {s_['rms']:.4f} mm (n={s_['n']:,})"])
     if rows:
-        t = axt.table(cellText=rows[:20], colWidths=[0.42, 0.58], loc="upper left", cellLoc="left")
-        t.auto_set_font_size(False)
-        t.set_fontsize(12)
-        t.scale(1, 1.9)
+        from .metrology_pdf import draw_stats_table
+        draw_stats_table(axt, rows[:20], [0.42, 0.58], fontsize=9)
 
     axp = fig.add_subplot(gs[3, 1])
     axp.axis("off")
@@ -1072,12 +1052,57 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
     elif ff_zones and not auto_exclude:
         notes.append("End-face features were NOT excluded (--no-auto-exclude): " +
                      "; ".join(z.get("label", "feature") for z in ff_zones))
+    # A Fusion-exported STEP has no engine face-feature list. Detect balance cuts on the
+    # solid itself and run them through the same exclusion policy. Engine metadata wins
+    # when it already recorded cuts, so the two lists are not added together.
+    if spec_version == "v3" and auto_exclude and int(balance_vertex_mask.sum()) == 0:
+        _engine_balance = False
+        if conv0:
+            try:
+                from .exclusions import report_has_balance_cuts
+                _crep_bal = json.loads(Path(conv0).read_text()) if not isinstance(conv0, dict) else conv0
+                _engine_balance = report_has_balance_cuts(_crep_bal)
+            except (OSError, ValueError, TypeError):
+                _engine_balance = False
+        if not _engine_balance:
+            try:
+                from .exclusions import standalone_balance_cuts
+                found = standalone_balance_cuts(work, solid_tm, dv, axis[0], axis[1], caps=balance_caps)
+            except ValueError as _bal_ex:
+                notes.append(f"Standalone balance-cut detection: {_bal_ex}")
+                found = None
+            if found is not None and int(found["vertex_mask"].sum()):
+                ff_decision = found["decision"]
+                accepted_bal = set(ff_decision["accepted_ids"])
+                for item, mask in found["masks"]:
+                    if item["id"] not in accepted_bal:
+                        ff_flagged.append({"label": item.get("label") or "balance cut",
+                                           "reason": "over the balance-cut depth or total-area cap: "
+                                                     "flagged, kept inspected"})
+                        continue
+                    balance_vertex_mask |= np.asarray(mask, bool)
+                    rec = _exclude(mask, "balance cut",
+                                   f"{item.get('label')}: detected on the solid with no engine "
+                                   f"face-feature list; area {item['area_mm2']:.1f} mm², "
+                                   f"depth {item['depth_mm']:.2f} mm",
+                                   label=item.get("label") or "balance cut")
+                    rec["category"] = "balance_cut"
+                notes.append("Standalone balance-cut detection (meshsolid.exclusions policy, "
+                             "no engine metadata): " + ff_decision["balance_cuts"]["line"])
+    user_face_mask = np.zeros(len(dv), bool)
     for k, fpath in enumerate(exclude_faces or []):
-        fm = load_scan(fpath)
+        try:
+            fm = load_scan(fpath)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"cannot read face selection {fpath}: {exc}") from exc
         flabel = X.face_label(fpath, k)
-        _exclude(X.faces_mask(cp, fm, tol=max(0.03, 2.0 * float(lin))), "user face selection",
-                 f"scan whose nearest solid point is on {flabel} ({len(fm.faces)} triangles, {Path(fpath).name})",
-                 label=flabel)
+        face_m = X.faces_mask(cp, fm, tol=max(0.03, 2.0 * float(lin)))
+        user_face_mask |= np.asarray(face_m, bool)
+        rec = _exclude(face_m, "user face selection",
+                       f"scan whose nearest solid point is on {flabel} ({len(fm.faces)} triangles, {Path(fpath).name})",
+                       label=flabel)
+        rec["category"] = "user_face"
+        rec["counted_against"] = "not the 5 % exclusion cap"
     for k, z in enumerate(X.parse_zones(zones_text)):
         _exclude(X.zone_mask(work.vertices, z), "typed zone", X.zone_text(z), label=f"typed zone {k + 1} ({z['type']})")
     if exclude_mask is not None:
@@ -1233,7 +1258,8 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
         _spec = SPECS.get(spec_version) or SPECS["v2" if align_method == "v2" else "v1"]
         _cap_v = beyond_cap if cap is not None else (~face_zone_excluded & (np.abs(dv) > _spec["outlier_cap"]["cap_mm"]))
         sm = _metrics(dv, face_zone_excluded, _cap_v, tol=pass_tol,
-                      balance_excluded=balance_vertex_mask if spec_version == "v3" else None)
+                      balance_excluded=balance_vertex_mask if spec_version == "v3" else None,
+                      user_excluded=user_face_mask if spec_version == "v3" else None)
         if spec_version == "v3":
             try:
                 _crep_ex = json.loads(Path(conv).read_text()) if conv else {}
@@ -1301,6 +1327,18 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
         st["result_engine_limit"] = vd["engine_limit"]["result"]    # 1.0.1 rule, PASS refused above 5 % excluded
         st["result_engine_limit_label"] = vd["engine_limit"]["label"]
         st["n_not_inspected"] = int(face_zone_excluded.sum())
+        if spec_version == "v3":
+            n_user = int(user_face_mask.sum())
+            pct_user = 100.0 * n_user / max(len(dv), 1)
+            st["user_face_exclusions"] = {
+                "n_points": n_user,
+                "pct_of_scan": round(pct_user, 4),
+                "n_selections": int(len(exclude_faces or [])),
+                "counted_against": "not the 5 % exclusion cap",
+                "line": (f"user face selection: {n_user} points ({pct_user:.2f} % of the scan)"
+                         + (f", {len(exclude_faces or [])} face selection(s)" if exclude_faces else "")
+                         + "; not counted in the 5 % exclusion cap"),
+            }
         st["excluded_breakdown"] = [{k: e[k] for k in ("reason", "label", "n", "n_new", "pct_of_scan")}
                                     for e in not_inspected]
         by_reason = {}
@@ -1451,6 +1489,8 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
         "per_face": per_face,
         "per_sector": per_sector,
     }
+    from .support_gate import attach_missing_material
+    attach_missing_material(report, (st or {}).get("solid_to_scan_gate") if st else None)
     if not report["watertight_solid"]:
         report["notes"].append("The solid tessellation is not watertight; the sign of the distance "
                                "uses the tessellated face normal and may flip on open edges.")
