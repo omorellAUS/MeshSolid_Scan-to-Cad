@@ -912,7 +912,7 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
         accept_pct=95.0, meta=None, pdf=True, cap_rgb=CAP_RGB, exclude_mask=None,
         exclude_mask_reason="external vertex mask", keep_arrays=False, ang=0.1, align_method="v2",
         n_fold=None, align_T0=None, align_min_points=None, auto_exclude_2mm=True,
-        spec_version="v3", balance_caps=None, exclude_zones=()):
+        spec_version="v3", balance_caps=None, exclude_zones=(), backface_ring_mm=None):
     """meta: report header strings (title, part_name, operator). zones_text: typed exclusion zones.
     exclude_faces: STL files (mm) of solid faces to disregard. convert_report: the MeshSolid conversion
     report that built the solid (found beside the STEP when omitted); hand-entered features in it are
@@ -1162,6 +1162,18 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
             "line": (f"zone {str(raw_name).strip().lower()}: {n_z} points ({pct_z:.2f} % of the scan); "
                      "not counted in the 5 % exclusion cap"),
         })
+    ring_mask = np.zeros(len(dv), bool)
+    if backface_ring_mm is not None:
+        from .balance_ring import detect_backface_ring
+        ring = detect_backface_ring(np.asarray(work.vertices, float), axis[0], axis[1], backface_ring_mm,
+                                    normals=np.asarray(work.vertex_normals, float))
+        ring_mask = np.asarray(ring["mask"], bool)
+        rec = _exclude(ring_mask, "backface balance ring", ring["line"], label="backface balance ring")
+        rec["category"] = "backface_ring"
+        rec["counted_against"] = "not the 5 % exclusion cap"
+        backface_ring_public = ring["public"]
+    else:
+        backface_ring_public = None
     for k, z in enumerate(X.parse_zones(zones_text)):
         _exclude(X.zone_mask(work.vertices, z), "typed zone", X.zone_text(z), label=f"typed zone {k + 1} ({z['type']})")
     if exclude_mask is not None:
@@ -1319,7 +1331,8 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
         sm = _metrics(dv, face_zone_excluded, _cap_v, tol=pass_tol,
                       balance_excluded=balance_vertex_mask if spec_version == "v3" else None,
                       user_excluded=user_face_mask if spec_version == "v3" else None,
-                      zone_excluded=zone_exclude_mask if spec_version == "v3" else None)
+                      zone_excluded=zone_exclude_mask if spec_version == "v3" else None,
+                      ring_excluded=ring_mask if spec_version == "v3" else None)
         if spec_version == "v3":
             try:
                 _crep_ex = json.loads(Path(conv).read_text()) if conv else {}
@@ -1400,6 +1413,8 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
                          + "; not counted in the 5 % exclusion cap"),
             }
             st["zone_exclusions"] = zone_rows
+            if backface_ring_public is not None:
+                st["backface_ring"] = backface_ring_public
         st["excluded_breakdown"] = [{k: e[k] for k in ("reason", "label", "n", "n_new", "pct_of_scan")}
                                     for e in not_inspected]
         by_reason = {}
@@ -1641,6 +1656,9 @@ def main(argv=None):
     ap.add_argument("--no-section-plot", action="store_true")
     ap.add_argument("--zones", default="", help="typed exclusion zones: 'box(x0,y0,z0,x1,y1,z1); cyl(px,py,pz,dx,dy,dz,r[,t0,t1])'")
     ap.add_argument("--exclude-faces", action="append", default=[], help="STL (mm) of solid faces to disregard (repeatable)")
+    ap.add_argument("--backface-ring-mm", type=float, default=None,
+                    help="exclude the backface balance ring, this many mm in from the outer edge "
+                         "(default off). Fails with a clear message when no axisymmetric back face is found.")
     ap.add_argument("--exclude-zone", action="append", default=[],
                     help="exclude a whole geometric zone (backface, frontface, bore, blades, hub, flank, tip, end_face); "
                          "repeatable. Rim, step, and chamfer vertices in that zone are included. "
@@ -1693,7 +1711,7 @@ def _main_run(a, scan, solid, tags):
               section=None if a.no_section_plot else a.section,
               do_map=not a.no_map, do_zones=not a.no_zones, do_histogram=not a.no_histogram,
               do_section=not a.no_section_plot, zones_text=a.zones, exclude_faces=a.exclude_faces,
-              exclude_zones=a.exclude_zone,
+              exclude_zones=a.exclude_zone, backface_ring_mm=a.backface_ring_mm,
               convert_report=a.convert_report, auto_exclude=not a.no_auto_exclude,
               auto_exclude_2mm=not a.no_auto_exclude_2mm, accept_pct=a.accept_pct,
               spec_version=a.spec,

@@ -124,7 +124,7 @@ def _q(a, p):
 
 
 def metrics(dv, excluded, beyond_cap, tol=None, balance_excluded=None, user_excluded=None,
-            zone_excluded=None):
+            zone_excluded=None, ring_excluded=None):
     """Spec numbers from per-vertex signed deviations.
 
     dv: signed deviation per scan vertex (mm). excluded: bool mask of vertices removed by a NAMED reason
@@ -147,7 +147,8 @@ def metrics(dv, excluded, beyond_cap, tol=None, balance_excluded=None, user_excl
     bal = _mask(balance_excluded)
     user = _mask(user_excluded)
     zone = _mask(zone_excluded)
-    excluded = excluded | bal | user | zone
+    ring = _mask(ring_excluded)
+    excluded = excluded | bal | user | zone | ring
     beyond_cap = np.asarray(beyond_cap, bool) & ~excluded
     insp = ~excluded
     d = dv[insp]
@@ -157,16 +158,18 @@ def metrics(dv, excluded, beyond_cap, tol=None, balance_excluded=None, user_excl
     n_cap = int(beyond_cap.sum())
     kept = insp & ~beyond_cap
     dk = dv[kept]
-    general = excluded & ~bal & ~user & ~zone
+    general = excluded & ~bal & ~user & ~zone & ~ring
     out = {
         "n_scan": n_scan, "n_inspected": n_insp, "n_excluded": int(general.sum()),
         "n_balance_cuts": int((excluded & bal).sum()),
         "n_user_face": int((excluded & user).sum()),
         "n_zone_excluded": int((excluded & zone).sum()),
+        "n_backface_ring": int((excluded & ring).sum()),
         "pct_excluded": round(100.0 * float(general.sum()) / max(n_scan, 1), 4),
         "pct_balance_cuts": round(100.0 * float((excluded & bal).sum()) / max(n_scan, 1), 4),
         "pct_user_face": round(100.0 * float((excluded & user).sum()) / max(n_scan, 1), 4),
         "pct_zone_excluded": round(100.0 * float((excluded & zone).sum()) / max(n_scan, 1), 4),
+        "pct_backface_ring": round(100.0 * float((excluded & ring).sum()) / max(n_scan, 1), 4),
         "capped_count": n_cap, "pct_capped": round(100.0 * n_cap / max(n_insp, 1), 4),
         "rms_uncapped": round(float(np.sqrt(np.mean(d * d))), 5) if d.size else None,
         "mean_signed": round(float(np.mean(d)), 5) if d.size else None,

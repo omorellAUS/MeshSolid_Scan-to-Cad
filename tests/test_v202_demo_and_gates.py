@@ -319,3 +319,40 @@ def test_whole_zone_exclude_includes_the_chamfer_and_skips_the_5pct_cap(tmp_path
     bare.faces = bare.faces[:0]
     with pytest.raises(ValueError, match="no vertices"):
         zone_membership_mask(bare, part, "backface")
+
+
+def test_backface_balance_ring_is_its_own_line_and_refuses_a_box(tmp_path):
+    import trimesh
+    from meshsolid.balance_ring import BackfaceRingError, detect_backface_ring
+    from meshsolid.metrology import rotation_axis, run
+    from meshsolid.pipeline import Params, run as engine_run
+    part = _cylinder_with_chamfer()
+    centre, direction = rotation_axis(part)
+    ring = detect_backface_ring(part.vertices, centre, direction, 8.0,
+                                normals=part.vertex_normals)
+    assert ring["n_points"] > 0
+    assert ring["radius_outer_mm"] - ring["radius_inner_mm"] == pytest.approx(8.0, abs=1.5)
+    assert "not counted" in ring["line"]
+    with pytest.raises(ValueError, match="positive"):
+        detect_backface_ring(part.vertices, centre, direction, 0)
+    box = trimesh.creation.box(extents=(40, 25, 12))
+    bc, bu = rotation_axis(box)
+    with pytest.raises(BackfaceRingError, match="no axisymmetric backface"):
+        detect_backface_ring(box.vertices, bc, bu, 30.0, normals=box.vertex_normals)
+    part.export(tmp_path / "scan.stl")
+    part.export(tmp_path / "solid.stl")
+    rep = run(tmp_path / "scan.stl", tmp_path / "solid.stl", tmp_path / "out", device="cpu",
+              align=False, pdf=False, do_map=False, do_zones=False, do_histogram=False,
+              do_section=False, n_probes=1, auto_exclude_2mm=False, backface_ring_mm=8.0)
+    info = rep["stats"]["backface_ring"]
+    assert info["n_points"] > 0
+    assert "not counted" in info["line"] or "not in the 5" in info["line"]
+    assert rep["stats"]["pct_excluded"] <= 5.0
+    assert rep["stats"]["spec_metrics"]["n_backface_ring"] == info["n_points"]
+    box.export(tmp_path / "box.stl")
+    failed = engine_run(tmp_path / "box.stl", None, None,
+                        Params(backface_ring_mm=30.0, impeller="off", gears="off", screws="off",
+                               splines="off", freeform=False, threads=False))
+    assert failed[0]["end_reason"] == "crashed"
+    assert "no axisymmetric backface" in failed[0]["failure"]
+    assert "step" not in failed[0]

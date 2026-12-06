@@ -136,6 +136,11 @@ def main(argv=None):
                     help="balance-cut depth cap in mm (own cap, not the 5%% exclusion cap)")
     ap.add_argument("--balance-area-cap", type=float, default=2500.0,
                     help="balance-cut total-area cap in mm^2 (own cap, not the 5%% exclusion cap)")
+    ap.add_argument("--backface-ring", action="store_true",
+                    help="disregard the impeller backface balance ring (outer annulus, default width 30 mm). "
+                         "Fails with a clear message when the part has no axisymmetric back face.")
+    ap.add_argument("--backface-ring-mm", type=float, default=None,
+                    help="width of that ring in mm, measured inward from the outer edge (implies --backface-ring)")
     ap.add_argument("--fuse-bench", action="store_true",
                     help="opt-in: time OpenCASCADE parallel and glue options on the impeller fuse. "
                          "Off by default. The default solid is unchanged.")
@@ -187,7 +192,11 @@ def main(argv=None):
     for m in a.measure:
         k, v = m.split("=")
         meas[k] = float(v)
+    ring_mm = a.backface_ring_mm
+    if a.backface_ring and ring_mm is None:
+        ring_mm = 30.0
     p = Params(tol=a.tol, sharp_deg=a.sharp_deg, round_tol=a.round_tol, do_round=not a.no_round, max_tools=a.max_tools, builder=a.builder, split_bodies=not a.no_split_bodies,
+               backface_ring_mm=ring_mm,
                balance_cuts=a.balance_cuts, rim_slots=a.rim_slots, gears=a.gears, gear_build=a.gear_build,
                impeller=a.impeller, normalise=a.normalise, screws=a.screws, bearing_build=a.bearing_build, notes=tuple(a.note),
                time_budget_s=a.time_budget, accuracy=a.accuracy, mesh_source=a.mesh_source, parts_csv=a.parts,

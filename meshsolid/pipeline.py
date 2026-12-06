@@ -66,6 +66,8 @@ class Params:
     parts_csv: str | None = None
     balance_depth_cap_mm: float = 5.0
     balance_area_cap_mm2: float = 2500.0
+    # None = off. A positive width disregards that many mm of the back face, inward from the rim.
+    backface_ring_mm: float | None = None
     fuse_bench: bool = False         # opt-in OpenCASCADE parallel/glue timings; off leaves the default solid
     # Per-stage caps (seconds). With a run budget the cap is shortened to the time still left.
     stage_limits: dict = field(default_factory=lambda: {
@@ -727,6 +729,33 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     from . import device as _D
     rep["device"] = _D.report()
     rep["tolerance"] = {"tol": tol, "noise_sigma_est": sigma, "exact_mesh_detected": exact, "auto": pr.tol is None}
+    CURRENT["backface_ring_mask"] = None
+    ring_mm = getattr(pr, "backface_ring_mm", None)
+    if ring_mm:
+        from .balance_ring import BackfaceRingError, detect_backface_ring
+        from .metrology import rotation_axis
+        try:
+            centre, direction = rotation_axis(mesh)
+            ring = detect_backface_ring(mesh.vertices, centre, direction, ring_mm,
+                                        normals=np.asarray(mesh.vertex_normals, float))
+        except BackfaceRingError as exc:
+            rep["status"] = "failed"
+            rep["end_reason"] = "crashed"
+            rep["failure"] = str(exc)
+            rep["seconds"] = time.time() - t0
+            _stage(rep, "done")
+            _save_report(rep, report_path)
+            return rep, None, None, [], None
+        except ValueError as exc:
+            rep["status"] = "failed"
+            rep["end_reason"] = "crashed"
+            rep["failure"] = str(exc)
+            rep["seconds"] = time.time() - t0
+            _stage(rep, "done")
+            _save_report(rep, report_path)
+            return rep, None, None, [], None
+        rep["backface_ring"] = ring["public"]
+        CURRENT["backface_ring_mask"] = np.asarray(ring["mask"], bool)
     # CAD-tessellated STL (prints exported from CAD): tolerance from the facet chord sag, smooth faceted
     # skins routed to the freeform path (meshsolid.facets)
     from . import facets as _FA
@@ -1279,6 +1308,10 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     if b.ok:
         ts = time.time()
         exf = thread_faces.copy()
+        ring_v = CURRENT.get("backface_ring_mask")
+        if ring_v is not None and len(ring_v) == len(mesh.vertices) and np.any(ring_v):
+            exf = exf | np.asarray(ring_v, bool)[np.asarray(mesh.faces)].all(1)
+            rep["deviation_note_backface_ring"] = (rep.get("backface_ring") or {}).get("line")
         n_fill = 0
         if fill_faces is not None and len(fill_faces):
             n_fill = int(len(fill_faces))

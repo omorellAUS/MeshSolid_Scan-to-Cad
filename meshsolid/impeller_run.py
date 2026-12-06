@@ -119,7 +119,26 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
     Nq = solid_mesh.face_normals[fi]; Nl = np.c_[Nq @ F.e1, Nq @ F.e2, Nq @ F.u]
     faces = end_faces(Ql, Nl, 0.5 * bore, spec.r_te)
     stub, cap = scan_only(P, dv, faces, float(Ql[:, 2].min()), float(Ql[:, 2].max()), 0.5 * bore)
-    exv = stub | cap | ff_vmask
+    ring_mask = np.zeros(len(mesh.vertices), bool)
+    ring_mm = getattr(pr, "backface_ring_mm", None)
+    if ring_mm:
+        from .balance_ring import BackfaceRingError, detect_backface_ring
+        try:
+            ring = detect_backface_ring(np.asarray(mesh.vertices, float), F.a0, F.u, ring_mm,
+                                        normals=np.asarray(mesh.vertex_normals, float))
+        except (BackfaceRingError, ValueError) as exc:
+            rep["status"] = "failed"
+            rep["end_reason"] = "crashed"
+            rep["failure"] = str(exc)
+            from .support_gate import attach_missing_material
+            attach_missing_material(rep, None)
+            return rep, None
+        rep["backface_ring"] = ring["public"]
+        ring_mask = np.asarray(ring["mask"], bool)
+        # Points on the ring are not balance cuts and are not used to pull the back face.
+        dv = np.array(dv, float)
+        dv[ring_mask] = 0.0
+    exv = stub | cap | ff_vmask | ring_mask
     bal, bal_faces = detect_on_build(mesh, solid_mesh, dv, F.a0, F.u)
     rep["balance_cuts"] = bal | {"axis_point": np.round(F.a0, 4).tolist(), "axis_dir": np.round(F.u, 6).tolist(),
                                  "note": "end-face exclusions and named Metrology regions come from face_features; "
