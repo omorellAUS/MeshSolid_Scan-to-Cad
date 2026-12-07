@@ -120,6 +120,247 @@ def _fit_radius(points, origin, direction):
     return radius, residual, "cylinder"
 
 
+def fillet_ladder(shape, chains, timeout_s=GROUP_TIMEOUT_S, scales=SCALES, skip_points=None, le_tip=None):
+    """Fillet ``chains`` onto ``shape``. Returns ``(shape, report)``. The input solid is kept if every attempt fails."""
+    if shape is None:
+        raise ValueError("fillet ladder needs a solid")
+    report = {"chains": [], "totals": {"chains": 0, "applied": 0, "reduced": 0, "skipped": 0, "timed_out": 0},
+              "timeout_s": float(timeout_s)}
+    try:
+        rows, built = _run_ladder(shape, chains or [], float(timeout_s), tuple(scales), skip_points, le_tip)
+    except Exception as exc:  # noqa: BLE001
+        report["error"] = f"{type(exc).__name__}: {exc}"
+        return shape, report
+    report["chains"] = rows
+    for row in rows:
+        report["totals"]["chains"] += 1
+        status = row["status"]
+        if status in report["totals"]:
+            report["totals"][status] += 1
+        elif status == "timed out":
+            report["totals"]["timed_out"] += 1
+    return built, report
+
+
+def fillet_summary(report):
+    """One line for the add-in. None when the ladder did not run."""
+    if not report:
+        return None
+    totals = report.get("totals") or {}
+    if not totals.get("chains"):
+        return None
+    return ("fillets {applied} applied, {reduced} reduced, {skipped} skipped, {timed_out} timed out"
+            .format(applied=totals.get("applied", 0), reduced=totals.get("reduced", 0),
+                    skipped=totals.get("skipped", 0), timed_out=totals.get("timed_out", 0)))
+
+
+def _run_ladder(shape, chains, timeout_s, scales, skip_points, le_tip):
+    rows = []
+    ready = []
+    for chain in chains:
+        row = {"id": chain.get("id"), "fitted_radius_mm": chain.get("fitted_radius_mm"),
+               "applied_radius_mm": None, "status": "skipped", "reason": chain.get("reason")}
+        if row["reason"]:
+            rows.append(row)
+            continue
+        if chain.get("fitted_radius_mm") is None:
+            row["reason"] = "radius not fitted"
+            rows.append(row)
+            continue
+        edge = _match_edge(shape, chain)
+        if edge is None:
+            row["reason"] = "no matching solid edge"
+            rows.append(row)
+            continue
+        if _blocked(edge["mid"], skip_points, le_tip):
+            row["reason"] = _blocked(edge["mid"], skip_points, le_tip)
+            rows.append(row)
+            continue
+        worked = _largest_scale(shape, edge["edge"], float(chain["fitted_radius_mm"]), scales, timeout_s)
+        if worked is None:
+            row["status"] = "timed out" if _LAST_TIMEOUT["hit"] else "skipped"
+            row["reason"] = "timed out" if _LAST_TIMEOUT["hit"] else "fillet would not build"
+            rows.append(row)
+            continue
+        ready.append((chain, edge["mid"], worked, row))
+        rows.append(row)
+    if not ready:
+        return rows, shape
+    combined = _combine(shape, ready, scales, timeout_s)
+    if combined is not None:
+        scale, built = combined
+        for chain, _mid, solo_scale, row in ready:
+            applied = float(chain["fitted_radius_mm"]) * scale
+            row["applied_radius_mm"] = round(applied, 3)
+            row["status"] = "applied" if abs(scale - 1.0) < 1e-6 and abs(solo_scale - 1.0) < 1e-6 else "reduced"
+            row["reason"] = None
+        return rows, built
+    current = shape
+    for chain, mid, solo_scale, row in ready:
+        edge = _match_edge(current, chain) or _match_edge_mid(current, mid)
+        if edge is None:
+            row["reason"] = "edge lost after an earlier fillet"
+            continue
+        trial = _try_fillet(current, edge["edge"], float(chain["fitted_radius_mm"]) * solo_scale, timeout_s)
+        if trial is None:
+            row["status"] = "timed out" if _LAST_TIMEOUT["hit"] else "skipped"
+            row["reason"] = "timed out" if _LAST_TIMEOUT["hit"] else "fillet would not build"
+            continue
+        current = trial
+        row["applied_radius_mm"] = round(float(chain["fitted_radius_mm"]) * solo_scale, 3)
+        row["status"] = "applied" if abs(solo_scale - 1.0) < 1e-6 else "reduced"
+        row["reason"] = None
+    return rows, current
+
+
+def _combine(shape, ready, scales, timeout_s):
+    from .occ_child import fillet_in_child
+    for scale in scales:
+        pairs = []
+        for chain, _mid, solo_scale, _row in ready:
+            if scale > solo_scale + 1e-9:
+                continue
+            edge = _match_edge(shape, chain)
+            if edge is None:
+                continue
+            pairs.append((edge["edge"], float(chain["fitted_radius_mm"]) * scale))
+        if len(pairs) != len(ready):
+            continue
+        _LAST_TIMEOUT["hit"] = False
+        try:
+            trial = fillet_in_child(shape, pairs, timeout_s)
+        except TimeoutError:
+            _LAST_TIMEOUT["hit"] = True
+            trial = None
+        except Exception:
+            trial = None
+        if _valid_solid(trial):
+            return scale, trial
+    return None
+
+
+def _largest_scale(shape, edge, radius, scales, timeout_s):
+    for scale in scales:
+        if _try_fillet(shape, edge, radius * scale, timeout_s) is not None:
+            return scale
+        if _LAST_TIMEOUT["hit"]:
+            return None
+    return None
+
+
+def _try_fillet(shape, edge, radius, timeout_s):
+    from .occ_child import fillet_in_child
+    _LAST_TIMEOUT["hit"] = False
+    try:
+        trial = fillet_in_child(shape, [(edge, float(radius))], timeout_s)
+    except TimeoutError:
+        _LAST_TIMEOUT["hit"] = True
+        return None
+    except Exception:
+        return None
+    return trial if _valid_solid(trial) else None
+
+
+_LAST_TIMEOUT = {"hit": False}
+
+
+def _blocked(mid, skip_points, le_tip):
+    if le_tip is not None:
+        try:
+            if le_tip(mid):
+                return "leading-edge tip kept sharp"
+        except Exception:
+            return "leading-edge tip kept sharp"
+    if skip_points is not None and len(skip_points):
+        points = np.asarray(skip_points, float)
+        if np.linalg.norm(points - mid, axis=1).min() < 1.5:
+            return "balance cut"
+    return None
+
+
+def _match_edge(shape, chain):
+    origin = np.asarray(chain["axis_point"], float)
+    direction = np.asarray(chain["axis_dir"], float)
+    half = 0.5 * float(chain.get("length_mm") or 0.0) + 2.0
+    best = None
+    for edge in _concave_edges(shape):
+        rel = edge["mid"] - origin
+        along = float(rel @ direction)
+        gap = float(np.linalg.norm(rel - along * direction))
+        if gap < 1.8 and abs(along) <= half and (best is None or gap < best[0]):
+            best = (gap, edge)
+    return None if best is None else best[1]
+
+
+def _match_edge_mid(shape, mid):
+    best = None
+    for edge in _concave_edges(shape):
+        gap = float(np.linalg.norm(edge["mid"] - mid))
+        if gap < 1.2 and (best is None or gap < best[0]):
+            best = (gap, edge)
+    return None if best is None else best[1]
+
+
+def _concave_edges(shape):
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.collections import IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as Map
+    from OCP.gp import gp_Pnt
+    mapping = Map()
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, mapping)
+    classifier = BRepClass3d_SolidClassifier(shape)
+    found = []
+    for index in range(1, mapping.Extent() + 1):
+        if mapping.FindFromIndex(index).Extent() != 2:
+            continue
+        edge = TopoDS.Edge(mapping.FindKey(index))
+        curve = BRepAdaptor_Curve(edge)
+        start, end = curve.FirstParameter(), curve.LastParameter()
+        mid_parameter = 0.5 * (start + end)
+        mid = curve.Value(mid_parameter)
+        point = np.array([mid.X(), mid.Y(), mid.Z()])
+        tangent = curve.DN(mid_parameter, 1)
+        tangent = np.array([tangent.X(), tangent.Y(), tangent.Z()])
+        norm = float(np.linalg.norm(tangent))
+        if norm < 1e-9:
+            continue
+        tangent = tangent / norm
+        helper = np.array([1.0, 0.0, 0.0] if abs(tangent[0]) < 0.9 else [0.0, 1.0, 0.0])
+        axis_u = np.cross(tangent, helper)
+        axis_u = axis_u / np.linalg.norm(axis_u)
+        axis_v = np.cross(tangent, axis_u)
+        inside = 0
+        for angle in np.linspace(0.0, 2.0 * math.pi, 8, endpoint=False):
+            sample = point + 0.4 * (math.cos(angle) * axis_u + math.sin(angle) * axis_v)
+            classifier.Perform(gp_Pnt(*map(float, sample)), 1e-6)
+            inside += classifier.State() == TopAbs_IN
+        if inside >= 4:
+            found.append({"edge": edge, "mid": point})
+    return found
+
+
+def _valid_solid(shape):
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.TopAbs import TopAbs_SOLID
+    from OCP.TopExp import TopExp_Explorer
+    if shape is None:
+        return False
+    try:
+        if shape.IsNull() or not BRepCheck_Analyzer(shape).IsValid():
+            return False
+    except Exception:
+        return False
+    count = 0
+    explorer = TopExp_Explorer(shape, TopAbs_SOLID)
+    while explorer.More():
+        count += 1
+        explorer.Next()
+    return count == 1
+
+
 def _unique_chains(chains):
     kept = []
     for chain in chains:

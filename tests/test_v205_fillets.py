@@ -10,8 +10,8 @@ from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS
 from OCP.gp import gp_Pnt
 
-from meshsolid.fillet_ladder import detect_fillet_chains
-from meshsolid.occ_util import shape_to_trimesh
+from meshsolid.fillet_ladder import detect_fillet_chains, fillet_ladder, fillet_summary
+from meshsolid.occ_util import check, shape_to_trimesh
 
 
 def _box(a, b):
@@ -58,6 +58,39 @@ def test_a_sharp_pocket_does_not_invent_a_fillet():
     _shape, mesh = _pocket(0.0)
     chains = [chain for chain in detect_fillet_chains(mesh) if chain.get("fitted_radius_mm")]
     assert chains == []
+
+
+def test_ladder_keeps_one_valid_solid_and_reports_every_chain():
+    sharp, _mesh = _pocket(0.0)
+    _filleted, mesh = _pocket(2.0)
+    chains = detect_fillet_chains(mesh)
+    built, report = fillet_ladder(sharp, chains, timeout_s=12)
+    assert check(built)
+    assert report["totals"]["chains"] == len(chains) >= 4
+    assert report["totals"]["applied"] + report["totals"]["reduced"] >= 1
+    assert all(row["status"] in {"applied", "reduced", "skipped", "timed out"} for row in report["chains"])
+    assert fillet_summary(report)
+
+
+def test_an_impossible_radius_steps_down():
+    sharp, _mesh = _pocket(0.0)
+    _filleted, mesh = _pocket(2.0)
+    chains = detect_fillet_chains(mesh)[:1]
+    chains[0]["fitted_radius_mm"] = 25.0
+    built, report = fillet_ladder(sharp, chains, timeout_s=8)
+    assert check(built)
+    assert report["chains"][0]["status"] == "reduced"
+    assert report["chains"][0]["applied_radius_mm"] < 25.0
+
+
+def test_a_leading_edge_tip_is_not_filleted():
+    sharp, _mesh = _pocket(0.0)
+    _filleted, mesh = _pocket(2.0)
+    chains = detect_fillet_chains(mesh)[:1]
+    built, report = fillet_ladder(sharp, chains, le_tip=lambda _mid: True)
+    assert check(built)
+    assert report["chains"][0]["status"] == "skipped"
+    assert report["chains"][0]["reason"] == "leading-edge tip kept sharp"
 
 
 def test_detection_rejects_an_empty_mesh():
