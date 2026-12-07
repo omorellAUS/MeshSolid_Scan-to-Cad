@@ -32,7 +32,7 @@ class Params:
     snap_angle_deg: float = 2.0
     accept_rms: float | None = None   # deviation acceptance: rms <= this (default from accuracy class)
     accept_p95: float | None = None   # p95 <= this (default from accuracy class)
-    accuracy: str | None = None       # "machined" (default) | "printed" (0.05 mm rms); see meshsolid.accuracy
+    accuracy: str | None = None       # machined | printed | organic | rough_scan; fixed limits in meshsolid.accuracy
     max_tools: int = 80          # cell-decomposition limit (fallback builder)
     # rotor balance cuts on the two end faces: "auto" = only for rotors that are not plain turned bodies
     # (bladed/toothed parts, which the revolve builder cannot build); a turned body such as a casing is
@@ -66,6 +66,8 @@ class Params:
     parts_csv: str | None = None
     balance_depth_cap_mm: float = 5.0
     balance_area_cap_mm2: float = 2500.0
+    # None = off. A positive width disregards that many mm of the back face, inward from the rim.
+    backface_ring_mm: float | None = None
     fuse_bench: bool = False         # opt-in OpenCASCADE parallel/glue timings; off leaves the default solid
     # Per-stage caps (seconds). With a run budget the cap is shortened to the time still left.
     stage_limits: dict = field(default_factory=lambda: {
@@ -510,9 +512,11 @@ def _run_bodies(input_path, mb, out_step, report_path, pr, preview_png):
     from OCP.BRep import BRep_Builder
     t0 = time.time()
     bodies, debris = mb
+    from .support_gate import MISSING_MATERIAL_DOC as _MM_DOC
     rep = {"tool": "meshsolid", "version": __version__, "spec_version": "v3", "input": str(input_path),
            "params": asdict(pr),
-           "status": "failed", "stages": {}, "multi_body": {"bodies": [], "debris": [
+           "status": "failed", "stages": {}, "missing_material_pct": None,
+           "missing_material_definition": _MM_DOC, "multi_body": {"bodies": [], "debris": [
                {"faces": int(len(d.faces)), "area": round(float(d.area), 4)} for d in debris]}}
     CURRENT.update(rep=rep, report_path=report_path, t0=t0)
     _stage(rep, "multi_body")
@@ -672,8 +676,10 @@ def _run(input_path, out_step, report_path, pr, deviation_ply, preview_png, meas
 
 def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png, measurements):
     t0 = time.time()
+    from .support_gate import MISSING_MATERIAL_DOC
     rep = {"tool": "meshsolid", "version": __version__, "spec_version": "v3", "input": str(input_path),
-           "params": asdict(pr), "status": "failed", "stages": {}}
+           "params": asdict(pr), "status": "failed", "stages": {},
+           "missing_material_pct": None, "missing_material_definition": MISSING_MATERIAL_DOC}
     CURRENT.update(rep=rep, report_path=report_path, t0=t0)
     _stage(rep, "load_repair")
     from .meshio import MeshInputError
@@ -723,6 +729,33 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     from . import device as _D
     rep["device"] = _D.report()
     rep["tolerance"] = {"tol": tol, "noise_sigma_est": sigma, "exact_mesh_detected": exact, "auto": pr.tol is None}
+    CURRENT["backface_ring_mask"] = None
+    ring_mm = getattr(pr, "backface_ring_mm", None)
+    if ring_mm:
+        from .balance_ring import BackfaceRingError, detect_backface_ring
+        from .metrology import rotation_axis
+        try:
+            centre, direction = rotation_axis(mesh)
+            ring = detect_backface_ring(mesh.vertices, centre, direction, ring_mm,
+                                        normals=np.asarray(mesh.vertex_normals, float))
+        except BackfaceRingError as exc:
+            rep["status"] = "failed"
+            rep["end_reason"] = "crashed"
+            rep["failure"] = str(exc)
+            rep["seconds"] = time.time() - t0
+            _stage(rep, "done")
+            _save_report(rep, report_path)
+            return rep, None, None, [], None
+        except ValueError as exc:
+            rep["status"] = "failed"
+            rep["end_reason"] = "crashed"
+            rep["failure"] = str(exc)
+            rep["seconds"] = time.time() - t0
+            _stage(rep, "done")
+            _save_report(rep, report_path)
+            return rep, None, None, [], None
+        rep["backface_ring"] = ring["public"]
+        CURRENT["backface_ring_mask"] = np.asarray(ring["mask"], bool)
     # CAD-tessellated STL (prints exported from CAD): tolerance from the facet chord sag, smooth faceted
     # skins routed to the freeform path (meshsolid.facets)
     from . import facets as _FA
@@ -1275,6 +1308,10 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     if b.ok:
         ts = time.time()
         exf = thread_faces.copy()
+        ring_v = CURRENT.get("backface_ring_mask")
+        if ring_v is not None and len(ring_v) == len(mesh.vertices) and np.any(ring_v):
+            exf = exf | np.asarray(ring_v, bool)[np.asarray(mesh.faces)].all(1)
+            rep["deviation_note_backface_ring"] = (rep.get("backface_ring") or {}).get("line")
         n_fill = 0
         if fill_faces is not None and len(fill_faces):
             n_fill = int(len(fill_faces))
@@ -1436,8 +1473,12 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             rep["deviation"]["solid_to_scan_gate"] = solid_to_scan(
                 mesh, solid_mesh, excluded_vertices=_ev if "_ev" in dir() else None, ignore_zones=he_zones)
             merge_into_verdict(rep.get("verdict"), rep["deviation"]["solid_to_scan_gate"])
+            from .support_gate import attach_missing_material
+            attach_missing_material(rep, rep["deviation"]["solid_to_scan_gate"])
         except Exception as _e:  # noqa: BLE001
             rep["deviation"]["solid_to_scan_gate"] = {"error": f"{type(_e).__name__}: {_e}"}
+            from .support_gate import attach_missing_material
+            attach_missing_material(rep, None)
         try:
             from .exclusions import publish as _publish_exclusions
             _publish_exclusions(rep, len(mesh.vertices), caps={
@@ -1445,6 +1486,24 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                 "area_mm2": getattr(pr, "balance_area_cap_mm2", 2500.0)})
         except Exception as _e:  # noqa: BLE001
             rep.setdefault("warnings", []).append(f"shared exclusion tally skipped ({type(_e).__name__}: {_e})")
+        from .accuracy import hold_class_limit
+        _rms_now = float((vd or {}).get("rms", 0.0) if isinstance(vd, dict) else 0.0)
+        _p95_now = float((vd or {}).get("p95", 0.0) if isinstance(vd, dict) else 0.0)
+        _held = hold_class_limit(bool(accepted), _rms_now, _p95_now, class_rms, class_p95)
+        if not _held:
+            accepted = False
+            rep["deviation"]["acceptance"]["passed"] = False
+            if _rms_now > class_rms + 1e-9 or _p95_now > class_p95 + 1e-9:
+                rep["deviation"]["acceptance"]["secondary_override_blocked"] = (
+                    "fixed class limit; blade-scatter and other secondary rules cannot accept a miss")
+                rep["deviation"]["acceptance"]["rms_limit"] = class_rms
+                rep["deviation"]["acceptance"]["p95_limit"] = class_p95
+            annotate_acceptance(rep["deviation"]["acceptance"], accepted=False,
+                                rms=_rms_now, p95=_p95_now,
+                                class_rms=class_rms, class_p95=class_p95,
+                                rule=rep["deviation"]["acceptance"].get("basis") or "")
+            if isinstance(rep.get("verdict"), dict):
+                rep["verdict"]["plain"] = rep["deviation"]["acceptance"].get("summary")
         if b is not None and getattr(b, "shape", None) is not None:
             try:
                 from .solid_check import assess_shape

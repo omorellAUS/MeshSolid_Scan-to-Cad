@@ -97,6 +97,7 @@ def detect(P, ds, Nn, faces, r_bore, R_out, cfg=BalanceConfig(), blades=None):
         & (r <= cfg.front_band[1] * faces["r_front_out"]),
     }
     cuts, mask = [], np.zeros(len(P), bool)
+    cut_vertex_masks = []
     diag = {}
     for plane, zm in zones.items():
         idx = np.where(zm)[0]
@@ -152,8 +153,13 @@ def detect(P, ds, Nn, faces, r_bore, R_out, cfg=BalanceConfig(), blades=None):
         for k, cut in found:
             cuts.append(cut)
             near = cKDTree(P[cand[k]]).query(P[idx], distance_upper_bound=cfg.dilate)[0] < np.inf
-            mask[idx[near]] = True
+            one = np.zeros(len(P), bool)
+            one[idx[near]] = True
+            mask |= one
+            cut_vertex_masks.append(one)
     detect.last_diag = diag
+    detect.last_cut_masks = cut_vertex_masks
+    detect.last_cut_records = [asdict(c) for c in cuts]
     return cuts, mask
 
 

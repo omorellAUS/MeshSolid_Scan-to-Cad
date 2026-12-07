@@ -124,16 +124,19 @@ def test_prune_job_folder_keeps_step_reports_and_logs(tmp_path):
     assert deleted
 
 
-def test_gate_text_names_blade_scatter_rule_and_class_ratio_without_flipping_accept():
+def test_gate_text_rejects_a_class_miss_even_when_blade_scatter_would_keep_it():
+    """2.0.2: blade-scatter no longer keeps a solid that missed the class limit."""
     text = describe_gate(True, 0.0504, 0.009, "1.5 x the blade-to-blade scatter of the folded side fits")
-    assert "1.5x blade-scatter" in text
+    assert "Rejected by the class limit" in text
     assert "5.6x over 0.009 mm" in text
+    assert "cannot override" in text
     acc = {"passed": True}
     annotate_acceptance(acc, accepted=True, rms=0.0504, p95=0.10, class_rms=0.009, class_p95=0.018,
                         rule="1.5 x the blade-to-blade scatter of the folded side fits")
-    assert acc["passed"] is True  # STEP is still written
+    assert acc["passed"] is False
     assert acc["class_limit_passed"] is False
     assert "5.6x over 0.009 mm" in acc["summary"]
+    assert acc.get("secondary_override_blocked")
 
 
 def test_impeller_build_stage_has_solid_count_and_the_log_line_uses_it():

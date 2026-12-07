@@ -1,47 +1,66 @@
 """Plain-language gate reporting.
 
-The boolean that decides whether a STEP is written is not changed here. The text
-states which rule accepted the solid and, when it missed the class limit, by how much.
+A miss of the selected class limit is a rejection. Blade-scatter and any other
+secondary rule cannot keep the solid. ``annotate_acceptance`` sets ``passed``
+false when the class is missed.
 """
 from __future__ import annotations
+
+from .accuracy import hold_class_limit
+
+
+def _over_class(rms: float | None, class_rms: float | None) -> bool:
+    try:
+        return (class_rms is not None and rms is not None and float(class_rms) > 0
+                and float(rms) > float(class_rms) + 1e-12)
+    except (TypeError, ValueError):
+        return False
 
 
 def describe_gate(accepted: bool, rms: float | None, class_rms: float | None, rule: str = "") -> str:
     """One or two sentences for the report and the log.
 
-    A solid kept by the widened blade-scatter gate still says it failed the class
-    limit, for example ``Accepted by the 1.5x blade-scatter rule. Failed the class
-    limit: 5.6x over 0.009 mm.``
+    A solid outside the class limit is rejected even when ``rule`` is the old
+    blade-scatter widening.
     """
+    if _over_class(rms, class_rms):
+        limit = float(class_rms)
+        ratio = float(rms) / limit
+        return (f"Rejected by the class limit: {ratio:.1f}x over {limit:.3f} mm. "
+                "A secondary rule such as blade-scatter cannot override the class.")
     parts: list[str] = []
     text = rule or ""
-    low = text.lower()
-    if accepted and "scatter" in low and "1.5" in text:
-        parts.append("Accepted by the 1.5x blade-scatter rule.")
-    elif accepted and "scatter" in low and ("3 x" in low or "3.0 x" in low or low.strip().startswith("3")):
-        parts.append("Accepted by the 3x blade-scatter rule.")
-    elif accepted and text:
-        parts.append(f"Accepted by the rule: {text}.")
+    if accepted and text:
+        parts.append("Accepted by the class limit.")
     elif accepted:
         parts.append("Accepted by the class limit.")
-    if class_rms is not None and rms is not None and float(class_rms) > 0:
-        limit = float(class_rms)
-        if float(rms) > limit + 1e-12:
-            ratio = float(rms) / limit
-            parts.append(f"Failed the class limit: {ratio:.1f}x over {limit:.3f} mm.")
-        else:
-            parts.append(f"Within the class limit ({limit:.3f} mm).")
+    else:
+        parts.append("Rejected.")
+    if class_rms is not None and rms is not None:
+        try:
+            if float(class_rms) > 0:
+                parts.append(f"Within the class limit ({float(class_rms):.3f} mm).")
+        except (TypeError, ValueError):
+            pass
     return " ".join(parts)
 
 
 def annotate_acceptance(acceptance: dict, *, accepted: bool, rms: float, p95: float,
                         class_rms: float, class_p95: float, rule: str) -> dict:
-    """Add the plain summary. ``passed`` stays whatever the caller set, so a STEP
-    that would have been written is still written."""
-    acceptance["summary"] = describe_gate(accepted, rms, class_rms, rule)
-    acceptance["class_rms_limit"] = float(class_rms)
-    acceptance["class_p95_limit"] = float(class_p95)
-    acceptance["class_limit_passed"] = bool(
-        float(rms) <= float(class_rms) + 1e-12 and float(p95) <= float(class_p95) + 1e-12)
+    """Record the class check. A class miss forces ``passed`` false."""
+    if not isinstance(acceptance, dict):
+        raise TypeError("acceptance must be a dict")
+    held = hold_class_limit(accepted, rms, p95, class_rms, class_p95)
+    acceptance["passed"] = bool(held)
+    acceptance["summary"] = describe_gate(held, rms, class_rms, rule)
+    try:
+        acceptance["class_rms_limit"] = float(class_rms)
+        acceptance["class_p95_limit"] = float(class_p95)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"class limits must be numbers in mm, got {class_rms!r}, {class_p95!r}") from exc
+    acceptance["class_limit_passed"] = bool(hold_class_limit(True, rms, p95, class_rms, class_p95))
     acceptance["accepting_rule"] = rule or ""
+    if not held and accepted:
+        acceptance["secondary_override_blocked"] = (
+            "fixed class limit; blade-scatter and other secondary rules cannot accept a miss")
     return acceptance

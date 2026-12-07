@@ -123,8 +123,12 @@ def main(argv=None):
     ap.add_argument("--deviation-ply", help="write colour-mapped deviation PLY")
     ap.add_argument("--preview", help="write preview PNG (input | solid | deviation)")
     ap.add_argument("--tol", type=float, default=None, help="fit tolerance mm (default: auto from noise estimate)")
-    ap.add_argument("--accuracy", choices=["machined", "printed"], default=None,
-                    help="deviation gate class: machined=1.5/3*tol (default); printed=0.05/0.10 mm absolute for FDM/SLA drone parts. The mesh classifier does not set or tighten this gate.")
+    ap.add_argument("--accuracy", choices=["machined", "printed", "organic", "rough_scan"], default=None,
+                    help="fixed deviation gate class (provisional 2.0.2 constants, not recomputed from the mesh): "
+                         "machined=0.020/0.040 mm (default; the auto 0.009 mm machined limit is retired), "
+                         "printed=0.050/0.100 mm, organic=0.100/0.200 mm, rough_scan=0.250/0.500 mm. "
+                         "A class miss is rejected. Blade-scatter cannot override it. "
+                         "The mesh classifier does not set or tighten this gate.")
     ap.add_argument("--mesh-source", choices=["scan", "cad_export"], default=None,
                     help="declared mesh source. Overrides parts.csv. The classifier is only a cross-check.")
     ap.add_argument("--parts", default=None, help="parts.csv; the source column for this mesh hash is authoritative")
@@ -132,6 +136,11 @@ def main(argv=None):
                     help="balance-cut depth cap in mm (own cap, not the 5%% exclusion cap)")
     ap.add_argument("--balance-area-cap", type=float, default=2500.0,
                     help="balance-cut total-area cap in mm^2 (own cap, not the 5%% exclusion cap)")
+    ap.add_argument("--backface-ring", action="store_true",
+                    help="disregard the impeller backface balance ring (outer annulus, default width 30 mm). "
+                         "Fails with a clear message when the part has no axisymmetric back face.")
+    ap.add_argument("--backface-ring-mm", type=float, default=None,
+                    help="width of that ring in mm, measured inward from the outer edge (implies --backface-ring)")
     ap.add_argument("--fuse-bench", action="store_true",
                     help="opt-in: time OpenCASCADE parallel and glue options on the impeller fuse. "
                          "Off by default. The default solid is unchanged.")
@@ -183,7 +192,11 @@ def main(argv=None):
     for m in a.measure:
         k, v = m.split("=")
         meas[k] = float(v)
+    ring_mm = a.backface_ring_mm
+    if a.backface_ring and ring_mm is None:
+        ring_mm = 30.0
     p = Params(tol=a.tol, sharp_deg=a.sharp_deg, round_tol=a.round_tol, do_round=not a.no_round, max_tools=a.max_tools, builder=a.builder, split_bodies=not a.no_split_bodies,
+               backface_ring_mm=ring_mm,
                balance_cuts=a.balance_cuts, rim_slots=a.rim_slots, gears=a.gears, gear_build=a.gear_build,
                impeller=a.impeller, normalise=a.normalise, screws=a.screws, bearing_build=a.bearing_build, notes=tuple(a.note),
                time_budget_s=a.time_budget, accuracy=a.accuracy, mesh_source=a.mesh_source, parts_csv=a.parts,

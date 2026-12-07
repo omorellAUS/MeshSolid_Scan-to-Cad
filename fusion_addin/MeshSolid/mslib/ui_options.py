@@ -5,7 +5,7 @@ flags against the engine's --help.  Nothing here invents engine behaviour: a par
 engine's existing recognisers on/off and picks the accuracy class."""
 from __future__ import annotations
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 
 # id, label, tooltip, engine options
 PART_TYPES = [
@@ -24,12 +24,21 @@ PART_TYPES = [
 ]
 
 # id, label, tooltip, engine --accuracy value (None = from part type)
+# Limits are the provisional fixed constants in meshsolid.accuracy.GATE_TABLE.
 ACCURACY = [
     ("auto", "Auto (from part type)", "Freeform -> Printed; everything else -> Machined.", None),
-    ("machined", "Machined (gate 1.5 / 3 x tol)",
-     "Deviation gate relative to the fit tolerance, which is estimated from the scan noise unless you set one.",
+    ("machined", "Machined (0.020 / 0.040 mm, provisional)",
+     "Fixed machined class. The old auto-computed 0.009 mm limit is retired. A miss is rejected.",
      "machined"),
-    ("printed", "Printed (0.05 / 0.10 mm)", "Absolute gate for FDM/SLA parts: rms 0.05 mm, p95 0.10 mm.", "printed"),
+    ("printed", "Printed (0.050 / 0.100 mm, provisional)",
+     "Fixed printed class: rms 0.050 mm, p95 0.100 mm.",
+     "printed"),
+    ("organic", "Organic (0.100 / 0.200 mm, provisional)",
+     "Fixed organic class: rms 0.100 mm, p95 0.200 mm. Provisional, awaiting repeat-scan sign-off.",
+     "organic"),
+    ("rough_scan", "Rough scan (0.250 / 0.500 mm, provisional)",
+     "Fixed rough-scan class: rms 0.250 mm, p95 0.500 mm. Provisional, awaiting repeat-scan sign-off.",
+     "rough_scan"),
 ]
 
 # id, label, engine --device value

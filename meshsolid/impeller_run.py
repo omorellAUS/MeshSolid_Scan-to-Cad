@@ -76,6 +76,8 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
         rep["status"] = "failed"
         rep["end_reason"] = "crashed"
         rep["failure"] = f"impeller build: valid={binfo['valid']} solids={binfo['n_solids']}"
+        from .support_gate import attach_missing_material
+        attach_missing_material(rep, None)
         return rep, None
     # Adaptive end-face classification (front/back): balance cuts and irregular slots are
     # excluded with a 2 mm boundary; periodic couplings (Hirth) are recognised and modelled
@@ -117,7 +119,26 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
     Nq = solid_mesh.face_normals[fi]; Nl = np.c_[Nq @ F.e1, Nq @ F.e2, Nq @ F.u]
     faces = end_faces(Ql, Nl, 0.5 * bore, spec.r_te)
     stub, cap = scan_only(P, dv, faces, float(Ql[:, 2].min()), float(Ql[:, 2].max()), 0.5 * bore)
-    exv = stub | cap | ff_vmask
+    ring_mask = np.zeros(len(mesh.vertices), bool)
+    ring_mm = getattr(pr, "backface_ring_mm", None)
+    if ring_mm:
+        from .balance_ring import BackfaceRingError, detect_backface_ring
+        try:
+            ring = detect_backface_ring(np.asarray(mesh.vertices, float), F.a0, F.u, ring_mm,
+                                        normals=np.asarray(mesh.vertex_normals, float))
+        except (BackfaceRingError, ValueError) as exc:
+            rep["status"] = "failed"
+            rep["end_reason"] = "crashed"
+            rep["failure"] = str(exc)
+            from .support_gate import attach_missing_material
+            attach_missing_material(rep, None)
+            return rep, None
+        rep["backface_ring"] = ring["public"]
+        ring_mask = np.asarray(ring["mask"], bool)
+        # Points on the ring are not balance cuts and are not used to pull the back face.
+        dv = np.array(dv, float)
+        dv[ring_mask] = 0.0
+    exv = stub | cap | ff_vmask | ring_mask
     bal, bal_faces = detect_on_build(mesh, solid_mesh, dv, F.a0, F.u)
     rep["balance_cuts"] = bal | {"axis_point": np.round(F.a0, 4).tolist(), "axis_dir": np.round(F.u, 6).tolist(),
                                  "note": "end-face exclusions and named Metrology regions come from face_features; "
@@ -127,29 +148,26 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
     dev, _, dv, face_dev, solid_mesh = deviation(mesh, shape, labels, lin=0.01, ang=0.5, exclude_faces=exf)
     rep["deviation"] = dev
     vd = dev.get("mesh_vertices_to_solid_excl", dev["mesh_vertices_to_solid"])
-    gate_basis = "1.5 x / 3 x the scan-noise tolerance"
     class_rms, class_p95 = float(accept_rms), float(accept_p95)
+    gate_basis = f"fixed class limit rms<={class_rms:.4f} mm, p95<={class_p95:.4f} mm"
     if pr.accept_rms is None and pr.accept_p95 is None:
-        # one blade patterned N times cannot fit the scan closer than the blades differ from each other:
-        # the folded side fits' residual (blade-to-blade scatter + noise) bounds what an N-fold model can
-        # reach, so the default limits are 1.5 x that scatter (rms, p95) when it exceeds the noise limits
+        # Blade-to-blade scatter is reported. It does not widen the class limit.
         sf = [v for v in (spec.info.get("side_fit") or {}).values() if isinstance(v, dict)]
         if sf:
-            s_rms = max(float(v["rms_mm"]) for v in sf); s_p95 = max(float(v["p95_mm"]) for v in sf)
-            # CAD meshes with no scan-only stub (exclusions empty) still have hub/eye error the
-            # blade-only side fit does not see — use a wider multiplier so the gate matches the
-            # historical end-to-end band (s09 ~0.09 rms, stg1 ~0.09–0.11).
+            s_rms = max(float(v["rms_mm"]) for v in sf)
+            s_p95 = max(float(v["p95_mm"]) for v in sf)
             n_ex = int((exv[np.asarray(mesh.faces)].any(1)).sum()) + int(bal_faces.sum())
             mult = 3.0 if n_ex == 0 else 1.5
-            if mult * s_rms > accept_rms or mult * s_p95 > accept_p95:
-                accept_rms = max(accept_rms, mult * s_rms); accept_p95 = max(accept_p95, mult * s_p95)
-                gate_basis = (f"{mult} x the blade-to-blade scatter of the folded side fits (rms {s_rms:.4f}, "
-                              f"p95 {s_p95:.4f} mm; exclusions={n_ex}): an N-fold model cannot fit closer; "
-                              f"noise tolerance {tol:.4f}")
-    # 0.005 mm absolute slack: borderline p95 (e.g. s07 0.0899 vs limit 0.088) must not false-fail
-    # when excl rms already matches the historical solid (~0.048).
-    _eps = 0.005
-    accepted = vd["rms"] <= accept_rms + _eps and vd["p95"] <= accept_p95 + _eps
+            wider = mult * s_rms > class_rms + 1e-12 or mult * s_p95 > class_p95 + 1e-12
+            gate_basis = (f"fixed class limit rms<={class_rms:.4f} mm, p95<={class_p95:.4f} mm; "
+                          f"{mult:g} x blade-to-blade scatter (rms {s_rms:.4f}, p95 {s_p95:.4f} mm, "
+                          f"exclusions={n_ex}) "
+                          + ("is wider than the class and is not applied"
+                             if wider else "is inside the class and is not applied"))
+    from .accuracy import hold_class_limit
+    accepted = hold_class_limit(
+        float(vd["rms"]) <= class_rms + 1e-9 and float(vd["p95"]) <= class_p95 + 1e-9,
+        vd["rms"], vd["p95"], class_rms, class_p95)
     rep["deviation"]["excluded_from_gate"] = {"scan_only_faces": int((exv[np.asarray(mesh.faces)].any(1)).sum()),
                                               "balance_cut_faces": int(bal_faces.sum()),
                                               "face_feature_faces": int(ff_faces.sum())}
@@ -171,7 +189,9 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
             exf = exf | m2[np.asarray(mesh.faces)].any(1)
             vd = dev.get("mesh_vertices_to_solid_excl") or dev.get("mesh_vertices_to_solid") or {}
             if vd:
-                accepted = bool(vd.get("rms", 1e9) <= accept_rms + _eps and vd.get("p95", 1e9) <= accept_p95 + _eps)
+                accepted = hold_class_limit(
+                    float(vd.get("rms", 1e9)) <= class_rms + 1e-9 and float(vd.get("p95", 1e9)) <= class_p95 + 1e-9,
+                    vd.get("rms"), vd.get("p95"), class_rms, class_p95)
                 rep["deviation"]["acceptance"]["passed"] = accepted
             rep["deviation"]["excluded_from_gate"]["auto_2mm_faces"] = int(m2[np.asarray(mesh.faces)].any(1).sum())
             basis = rep["deviation"]["acceptance"]["basis"]
@@ -199,8 +219,12 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
         rep["deviation"]["solid_to_scan_gate"] = solid_to_scan(
             mesh, solid_mesh, excluded_vertices=_ev if "_ev" in dir() else None, ignore_zones=he_zones)
         merge_into_verdict(rep.get("verdict"), rep["deviation"]["solid_to_scan_gate"])
+        from .support_gate import attach_missing_material
+        attach_missing_material(rep, rep["deviation"]["solid_to_scan_gate"])
     except Exception as _e:  # noqa: BLE001
         rep["deviation"]["solid_to_scan_gate"] = {"error": f"{type(_e).__name__}: {_e}"}
+        from .support_gate import attach_missing_material
+        attach_missing_material(rep, None)
     try:
         from .exclusions import publish as _publish_exclusions, hand_entered_volume_mm3, volume_check
         caps = {"depth_mm": getattr(pr, "balance_depth_cap_mm", 5.0),

@@ -68,15 +68,34 @@ def reconcile(declared, classifier_class):
 def gates_for_declared_scan(declared, gates, scan_tol, reason="exact mesh"):
     """Acceptance limits for a declared scan.
 
-    The fit tolerance used to build the solid is left alone. What this stops is the exact-mesh
-    (or facet-sag) tolerance tightening rms / p95 below the scan-noise tolerance
-    ``max(4.5·sigma, 5e-5·diag, 0.005)``. The classifier only produces a warning.
+    The fit tolerance used to build the solid is left alone. A fixed 2.0.2 class
+    limit is never replaced by ``1.5·scan-noise tol`` (that replacement is what
+    produced the retired 0.009 mm machined figure). The classifier only warns.
+
+    Gates that are not a fixed class keep the older rule: an exact-mesh or
+    facet-sag tolerance must not tighten rms / p95 below the scan-noise tolerance.
     """
-    out = dict(gates)
+    out = dict(gates or {})
     if normalize_source(declared) != "scan":
         return out, None
-    if out.get("class") == "printed":
-        return out, None
+    # Only gates produced by resolve_gates (fixed=True) refuse a mesh recomputation.
+    # A caller that still passes the pre-2.0.2 1.5·tol dict keeps the older
+    # "do not let an exact mesh tighten below scan noise" rule.
+    if out.get("fixed"):
+        try:
+            scan_tol_f = float(scan_tol)
+        except (TypeError, ValueError):
+            scan_tol_f = 0.0
+        scan_rms = 1.5 * scan_tol_f
+        rms = float(out.get("rms_limit") or 0.0)
+        warning = None
+        if rms + 1e-12 < scan_rms and "overridden accept_rms" not in (out.get("basis") or ""):
+            warning = (f"mesh source is scan; a scan-noise recomputation would set "
+                       f"rms<={scan_rms:.5f} mm from tol {scan_tol_f:.5f} mm ({reason}). "
+                       f"The fixed {out.get('class')} class limit rms<={rms:.5f} mm is kept "
+                       "and is not recomputed from the mesh.")
+        out["recomputed_from_mesh"] = False
+        return out, warning
     basis = out.get("basis") or ""
     if "overridden accept_rms" in basis or "overridden accept_p95" in basis:
         return out, None

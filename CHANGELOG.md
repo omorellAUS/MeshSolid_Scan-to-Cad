@@ -1,3 +1,13 @@
+# MeshSolid 2.0.2
+
+Provisional fixed gate classes, Metrology fixes, and synthetic test parts. Stage 3 fuse geometry is unchanged. Gate numbers await Olly's repeat-scan sign-off.
+
+- Fixed classes `machined`, `printed`, `organic`, `rough_scan` in `meshsolid.accuracy.GATE_TABLE`. The auto 0.009 mm machined limit is retired. A class miss is `rejected_by_gate`; blade-scatter cannot override it. Reports include `missing_material_pct` (unbacked solid beyond the support tolerance).
+- Standalone Metrology detects balance cuts without an engine report. Stats-table `rule` and `engine-limit` text wraps inside the cell. User face selections, whole-zone excludes (`--exclude-zone`), and the optional backface balance ring (`--backface-ring-mm`, default width 30 mm when `--backface-ring` is set) are each on their own line and are not in the 5 % cap. No axisymmetric back face fails with a clear message.
+- `python -m meshsolid.demo_parts` and `python scripts/score_demo_parts.py` build and score eight noisy tilted families. `python -m meshsolid.scan_noise` reports single-scan σ as σ_diff / √2 and the model-error budget against 0.03 mm.
+
+Known limitations: class limits are provisional; demo scores are not a claim about a real scanner; balance-cut detection needs point spacing under about 1.2 mm; the backface ring and whole-zone exclude need a recognised axisymmetric part.
+
 # MeshSolid 2.0.1
 
 Honest checks on the 2.0.0 engine. Stage 3 solid-building geometry is unchanged: the impeller fuse still uses the same booleans, and the STEP gate still uses the same deviation mask. What changed is measurement and reporting.

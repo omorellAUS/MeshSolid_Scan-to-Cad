@@ -100,6 +100,111 @@ def _hex(h):
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
 
 
+def _is_wrap_row(label):
+    text = str(label or "").strip().lower()
+    return text in {"rule", "engine-limit"} or text.startswith("engine-limit") or "engine limit" in text
+
+
+def wrap_cell(text, width):
+    """Wrap one cell. Long tokens break so a line cannot stay wider than ``width``."""
+    raw = "" if text is None else str(text)
+    width = max(8, int(width))
+    lines = textwrap.wrap(raw, width=width, break_long_words=True, break_on_hyphens=False) or [""]
+    return "\n".join(lines), lines
+
+
+def statistics_rows(stats, pass_tol):
+    """Summary rows shared by the PNG statistics panel. ``rule`` and ``engine-limit`` are wrapped later."""
+    stats = stats or {}
+    sm = stats.get("spec_metrics") or {}
+    vd = stats.get("verdict") or {}
+    tgt, eng = vd.get("target") or {}, vd.get("engine_limit") or {}
+    rule = tgt.get("rule") or "rms ≤ 0.03, ≥ 90 % in band (cap = fail), ≤ 5 % excl."
+    eng_txt = (stats.get("result_engine_limit_label") or eng.get("label") or "—")
+    if eng.get("rule"):
+        eng_txt = f"{eng_txt}  {eng['rule']}"
+    rows = [
+        ["verdict (target)", stats.get("result_label") or stats.get("result", "—")],
+        ["rule", rule],
+        ["engine-limit", eng_txt],
+    ]
+    if sm.get("rms_uncapped") is not None or stats.get("rms") is not None:
+        rows.append(["rms uncapped", _fmt(sm.get("rms_uncapped", stats.get("rms")))])
+    if sm.get("rms_capped") is not None:
+        rows.append(["rms capped", _fmt(sm.get("rms_capped"))])
+    elif stats.get("rms") is not None:
+        rows.append(["rms", _fmt(stats.get("rms"))])
+    if stats.get("mean") is not None:
+        rows += [
+            ["mean (signed)", _fmt(stats.get("mean"), signed=True)],
+            ["p95 |d|", _fmt(stats.get("p95"))],
+            ["max + / − (inspected)",
+             f"{_fmt(stats.get('max_plus'), signed=True)} / {_fmt(stats.get('max_minus'), signed=True)}"],
+            [f"within ±{float(pass_tol):g} mm", f"{float(stats.get('within_pass_pct', 0)):.2f} %"],
+        ]
+    if stats.get("missing_material_pct") is not None:
+        rows.append(["missing material", f"{float(stats['missing_material_pct']):.2f} % of the solid unbacked"])
+    uf = stats.get("user_face_exclusions") or {}
+    if uf.get("n_points"):
+        rows.append(["user face selection (not in the 5 %)", uf.get("line") or ""])
+    if stats.get("n") is not None:
+        rows.append(["vertices used / excl.", f"{stats.get('n', 0):,} / {stats.get('n_excluded', 0):,}"])
+    return rows
+
+
+def draw_stats_table(ax, rows, col_widths, fontsize=8):
+    """Draw a table whose text stays inside each cell.
+
+    ``rule`` and ``engine-limit`` values wrap to the column. Every text artist is
+    clipped to its rectangle, so a long string cannot paint past the right border.
+    """
+    from matplotlib.patches import Rectangle
+
+    ax.axis("off")
+    if not rows:
+        ax.text(0, 0.95, "—", fontsize=fontsize, color=MUTED, va="top", transform=ax.transAxes)
+        return [], []
+    widths = np.asarray(col_widths, float)
+    widths = widths / max(float(widths.sum()), 1e-9)
+    fig = ax.figure
+    pos = ax.get_position()
+    artists, wrapped_rows, line_counts, prepared = [], [], [], []
+    for row in rows:
+        cells, nlines = [], 1
+        for i, val in enumerate(row):
+            frac = float(widths[min(i, len(widths) - 1)])
+            width_in = pos.width * fig.get_figwidth() * frac
+            chars = max(10, int(width_in * 72.0 / (float(fontsize) * 0.55)) - 1)
+            raw = "" if val is None else str(val)
+            if i > 0 and (_is_wrap_row(row[0]) or len(raw) > chars):
+                text, lines = wrap_cell(raw, chars)
+            else:
+                text, lines = raw, raw.split("\n") or [raw]
+            cells.append(text)
+            nlines = max(nlines, len(lines))
+        prepared.append(cells)
+        wrapped_rows.append(cells)
+        line_counts.append(nlines)
+    total = sum(line_counts) or 1
+    y = 1.0
+    for cells, nlines in zip(prepared, line_counts):
+        h = nlines / total
+        y -= h
+        x = 0.0
+        for i, text in enumerate(cells):
+            cw = float(widths[min(i, len(widths) - 1)])
+            rect = Rectangle((x, y), cw, h, transform=ax.transAxes, facecolor="none",
+                             edgecolor=RULE, linewidth=0.6, clip_on=False)
+            ax.add_patch(rect)
+            txt = ax.text(x + min(0.012, cw * 0.04), y + h - min(0.02, h * 0.12), text,
+                          transform=ax.transAxes, fontsize=fontsize, va="top", ha="left",
+                          color=INK, clip_on=True, linespacing=1.05)
+            txt.set_clip_path(rect)
+            artists.append((txt, rect))
+            x += cw
+    return wrapped_rows, artists
+
+
 def _table(ax, rows, col_widths, header=None, fontsize=8, row_h=1.25, colors=None, header_color="#e8ebef"):
     ax.axis("off")
     if not rows:
@@ -204,8 +309,10 @@ def write_pdf(report, out_dir, dv=None, section=None, path=None):
     ex = st.get("pct_excluded")
     fig.text(0.325, 0.568, "target verdict" + (f" · {ex:.1f} % excluded" if ex is not None else ""),
              fontsize=T, color="white", ha="center", va="center")
-    fig.text(0.325, 0.545, (tgt.get("rule") or f"≥ {st.get('accept_pct', 95):g} % within ±{pass_tol:g} mm"),
-             fontsize=7.5, color="white", ha="center", va="center")
+    _rule_lines = textwrap.wrap(
+        tgt.get("rule") or f"≥ {st.get('accept_pct', 95):g} % within ±{pass_tol:g} mm",
+        width=64, break_long_words=True)[:2]
+    fig.text(0.325, 0.552, "\n".join(_rule_lines), fontsize=6.5, color="white", ha="center", va="top")
     er = eng.get("result") or "—"
     fig.patches.append(Rectangle((0.61, 0.53), 0.33, 0.10, transform=fig.transFigure, facecolor="white",
                                  edgecolor=_c(er), linewidth=2.0))
@@ -213,12 +320,18 @@ def write_pdf(report, out_dir, dv=None, section=None, path=None):
              ha="center", va="center")
     fig.text(0.775, 0.568, "engine-limit result (1.0.1 rule)" + (f" · {ex:.1f} % excl." if ex is not None else ""),
              fontsize=8.5, color=INK, ha="center", va="center")
-    fig.text(0.775, 0.545, f"≥ {st.get('accept_pct', 95):g} % within ±{pass_tol:g} mm, beyond-cap dropped",
-             fontsize=7.5, color=MUTED, ha="center", va="center")
+    _eng_rule = textwrap.wrap(
+        eng.get("rule") or f"≥ {st.get('accept_pct', 95):g} % within ±{pass_tol:g} mm, beyond-cap dropped",
+        width=36, break_long_words=True)[:2]
+    fig.text(0.775, 0.552, "\n".join(_eng_rule), fontsize=6.5, color=MUTED, ha="center", va="top")
     _section_title(fig, 0.495, "Summary", H)
     nin = report.get("not_inspected") or []
     sm = st.get("spec_metrics") or {}
+    _rule_full = tgt.get("rule") or ""
+    _eng_full = " ".join(x for x in (eng.get("label"), eng.get("rule")) if x)
     rows = [["spec version", str(st.get("spec_version") or tgt.get("spec_version") or "—")],
+            ["rule", _rule_full or "—"],
+            ["engine-limit", _eng_full or (st.get("result_engine_limit_label") or "—")],
             ["rms uncapped (verdict)", _fmt(sm.get("rms_uncapped"))],
             ["rms capped (spec cap)", _fmt(sm.get("rms_capped"))],
             ["capped (beyond the spec cap)", f"{int(sm.get('capped_count') or 0):,} points "
@@ -230,6 +343,11 @@ def write_pdf(report, out_dir, dv=None, section=None, path=None):
             ["p95 |d|", _fmt(st.get("p95"))],
             ["max + / max − (inspected)", f"{_fmt(st.get('max_plus'), signed=True)} / {_fmt(st.get('max_minus'), signed=True)}"],
             [f"within ±{pass_tol:g} mm (beyond-cap dropped, 1.0.1)", f"{st.get('within_pass_pct', 0):.2f} %"]]
+    if st.get("missing_material_pct") is not None:
+        rows.append(["missing material", f"{float(st['missing_material_pct']):.2f} % of the solid unbacked"])
+    uf = st.get("user_face_exclusions") or {}
+    if uf.get("n_points"):
+        rows.append(["user face selection (not in the 5 %)", uf.get("line") or ""])
     bal_line = (st.get("balance_cuts") or {}).get("line")
     if bal_line:
         rows.append(["balance cuts (own cap, not in the 5 %)", bal_line])
@@ -249,8 +367,7 @@ def write_pdf(report, out_dir, dv=None, section=None, path=None):
         rows.append([f"   flagged, kept inspected", _short(f_.get("label"), 58)])
     nr = len(rows)
     ax = fig.add_axes([0.06, 0.13, 0.88, 0.345])
-    _table(ax, rows, [0.42, 0.58], fontsize=12 if nr <= 8 else 11 if nr <= 12 else 9 if nr <= 16 else 8,
-           row_h=2.1 if nr <= 8 else 1.75 if nr <= 12 else 1.45 if nr <= 16 else 1.25)
+    draw_stats_table(ax, rows, [0.42, 0.58], fontsize=9 if nr <= 14 else 8 if nr <= 18 else 7)
     fig.text(0.06, 0.09, "Signed deviation, scan to solid: positive = scan outside the solid (material the solid lacks);\n"
              "negative = scan inside the solid. Details of excluded regions: page 'Not inspected'.",
              fontsize=9, color=MUTED, va="top")
