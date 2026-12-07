@@ -200,20 +200,35 @@ def align_rigid(source, target, iters=25, sample=6000, seed=0, trim=90.0):
     return T
 
 
-def _signed_surface(scan_a, scan_b, n=8000, seed=0):
-    import trimesh
-    n_vert = len(scan_a.vertices)
-    if n_vert == 0 or len(scan_b.faces) == 0:
+def _paired_normal_diff(scan_a, scan_b, n=8000, seed=0):
+    """Signed point-to-point difference along A's vertex normal.
+
+    Point-to-nearest-triangle distance is biased low when both scans are noisy:
+    the closest point on a triangle slides toward the query. Pair the same vertex
+    index when both meshes share that topology and the index residual is no worse
+    than the nearest vertex; otherwise use the nearest vertex.
+    """
+    from scipy.spatial import cKDTree
+    A = np.asarray(scan_a.vertices, float)
+    B = np.asarray(scan_b.vertices, float)
+    if len(A) < 10 or len(B) < 10 or len(getattr(scan_a, "faces", [])) == 0 or len(scan_b.faces) == 0:
         raise ScanNoiseError("repeat-scan measurement needs two meshes that both have faces")
-    pts = np.asarray(scan_a.vertices, float) if n_vert <= n else trimesh.sample.sample_surface(scan_a, int(n), seed=int(seed))[0]
-    try:
-        closest, dist, tri = trimesh.proximity.closest_point(scan_b, pts)
-    except Exception as exc:
-        raise ScanNoiseError(f"could not measure surface distance: {type(exc).__name__}: {exc}") from exc
-    normals = np.asarray(scan_b.face_normals, float)[np.asarray(tri, int)]
-    signed = np.einsum("ij,ij->i", pts - closest, normals)
-    mag = np.asarray(dist, float)
-    return np.where(signed < 0, -mag, mag)
+    normals = np.asarray(scan_a.vertex_normals, float)
+    normals = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+    if len(A) > int(n):
+        take = np.random.default_rng(seed).choice(len(A), int(n), replace=False)
+        A, normals = A[take], normals[take]
+        B_index = B[take] if len(B) == len(scan_a.vertices) else None
+    else:
+        take = None
+        B_index = B if len(A) == len(B) else None
+    dist, idx = cKDTree(B).query(A)
+    nn_signed = np.einsum("ij,ij->i", B[idx] - A, normals)
+    if B_index is not None:
+        index_signed = np.einsum("ij,ij->i", B_index - A, normals)
+        if np.median(np.abs(index_signed)) <= np.median(np.abs(nn_signed)) + np.median(dist) + 1e-9:
+            return index_signed
+    return nn_signed
 
 
 def repeat_scan_report(scan_a, scan_b, *, part_id=None, part_family=None, scanner=None, spray=None,
@@ -228,7 +243,7 @@ def repeat_scan_report(scan_a, scan_b, *, part_id=None, part_family=None, scanne
     moved = scan_b.copy()
     transform = align_rigid(moved, scan_a, seed=seed, sample=min(int(samples), 8000))
     moved.apply_transform(transform)
-    signed = _signed_surface(scan_a, moved, n=int(samples), seed=seed)
+    signed = _paired_normal_diff(scan_a, moved, n=int(samples), seed=seed)
     signed = np.asarray(signed, float)
     signed = signed[np.isfinite(signed)]
     if signed.size < 10:
@@ -245,7 +260,8 @@ def repeat_scan_report(scan_a, scan_b, *, part_id=None, part_family=None, scanne
         "diff_median_mm": round(float(np.median(np.abs(signed))), 6),
         "diff_signed_mean_mm": round(float(np.mean(signed)), 6),
         "single_scan_sigma_mm": round(sigma, 6),
-        "sqrt2_note": "single-scan noise σ = σ_diff / √2 because two independent scans add variances",
+        "diff_method": "paired_vertex_normal",
+        "sqrt2_note": "single-scan noise σ = rms(paired vertex difference along the normal) / √2",
         "target_rms_mm": target,
         "model_error_budget_mm": round(budget, 6),
         "model_error_budget_note": "sqrt(max(0, target_rms^2 - single_scan_sigma^2))",
