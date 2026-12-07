@@ -1,4 +1,7 @@
 """MeshSolid 2.0.5 fillet detection and ladder. Low-resolution synthetic parts only."""
+import importlib.util
+from pathlib import Path
+
 import numpy as np
 import pytest
 from OCP.BRepAdaptor import BRepAdaptor_Curve
@@ -91,6 +94,17 @@ def test_a_leading_edge_tip_is_not_filleted():
     assert check(built)
     assert report["chains"][0]["status"] == "skipped"
     assert report["chains"][0]["reason"] == "leading-edge tip kept sharp"
+
+
+def test_addin_shows_the_fillet_summary():
+    path = Path(__file__).resolve().parents[1] / "fusion_addin/MeshSolid/mslib/outcome.py"
+    spec = importlib.util.spec_from_file_location("outcome_fillet", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    line = module.fillet_line({"fillets": {"totals": {"chains": 2, "applied": 1, "reduced": 1,
+                                                     "skipped": 0, "timed_out": 0}}})
+    assert line == "fillets 1 applied, 1 reduced, 0 skipped, 0 timed out"
+    assert module.fillet_line({}) is None
 
 
 def test_detection_rejects_an_empty_mesh():

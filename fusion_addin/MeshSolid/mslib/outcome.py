@@ -25,6 +25,15 @@ def log_tail(path, n=15):
         return []
 
 
+def fillet_line(rep):
+    """One summary line. None when the ladder did not run."""
+    totals = ((rep or {}).get("fillets") or {}).get("totals") or {}
+    if not totals.get("chains"):
+        return None
+    return (f"fillets {totals.get('applied', 0)} applied, {totals.get('reduced', 0)} reduced, "
+            f"{totals.get('skipped', 0)} skipped, {totals.get('timed_out', 0)} timed out")
+
+
 def deviation_line(rep):
     dev = rep.get("deviation") or {}
     acc = dev.get("acceptance") or {}
@@ -91,7 +100,9 @@ def explain(rc, rep, log_path, timeout_s=None, step_path=None):
         return dict(kind="ok", title="Solid ready", importable=True, step=step,
                     message=("The engine built one valid solid within its own deviation limits (engine-limit result); "
                              "the target verdict below is the honest accuracy check." if vl else
-                             "The engine built one valid solid within its deviation limits.") + (f"\n{dl}" if dl else ""),
+                             "The engine built one valid solid within its deviation limits.")
+                    + (f"\n{dl}" if dl else "")
+                    + (f"\n{fillet_line(rep)}" if fillet_line(rep) else ""),
                     hint="")
     if status == "ok":
         return dict(kind="missing_step", title="STEP file missing", importable=False, step=None,
