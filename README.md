@@ -167,14 +167,14 @@ That writes `dist/MeshSolid-<version>-windows.zip`. The packer leaves out virtua
 
 ## Roadmap (2.0.0 through 2.3.1)
 
-2.0.0 and 2.0.1 are in this tree. Every later row is the plan for that release.
+2.0.0 through 2.0.3 are in this tree. 2.0.2 and 2.0.3 are GitHub pre-releases. Later rows are the plan.
 
 | Release | Focus | Status | Key deliverables |
 | --- | --- | --- | --- |
 | 2.0.0 | Reliability and traceability | Done | Clean restart from the 1.0.2a baseline. `parts.csv` and `scoreboard.py`. Per-stage time limits, units check, child-process heartbeat, recognition-only reduction above 300,000 faces, job-folder pruning, and the seven report bug fixes. |
 | 2.0.1 | Honest checks (spec v3) and fuse profile | Released | Shared exclusion list. Bore-adjusted volume and support checks. Balance-cut cap (5 mm / 2,500 mm²). Uncapped and capped RMS. Exact-mesh gate tightening ignored on declared scans. Stage 3 `FuseProfile`. |
-| 2.0.2 | Test parts and fixed gate classes | Next | Synthetic scan generator for housings, covers, levers, pulleys, gears, brackets, castings, and bolts. Repeat-scan noise-floor measurement. Signed-off fixed tolerance classes. |
-| 2.0.3 | Faster fuse, and always a solid | Planned | Stage 3 boolean speedup, with a target under 5 minutes guided by the 2.0.1 profile. `split-and-keep` surfacing behind a flag. `_APPROX` freeform solid fallback so a part still receives a STEP. |
+| 2.0.2 | Test parts and fixed gate classes | Pre-release | Synthetic scan generator for housings, covers, levers, pulleys, gears, brackets, castings, and bolts. Repeat-scan noise-floor measurement. Fixed tolerance classes, still provisional. |
+| 2.0.3 | Honest gates, fuse-fast, _APPROX | Pre-release | Paired-normal repeat-scan noise, flagged class overrides, scaled backface ring. `--fuse-fast` is opt-in and not yet verified on Stage 3. `split_and_keep` is a stub. `_APPROX` is a convex hull, never a class pass. |
 | 2.0.4 | Prismatic auto-construct | Provisional | Build-plan preview. Snapped section sketches, one per step. A feature is kept only when it improves deviation. |
 | 2.0.5 | Fillets that finish | Provisional | Cylinder and sphere radii fitted to the scan. Fillet ladder: largest working radius, with a time limit per fillet group. |
 | 2.0.6 | Turned parts and scan merging | Provisional | Axial section profiles: grooves, recesses, keyways, flats, and cross holes. Open3D registration and merging of several scans. |
