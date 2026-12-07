@@ -1,0 +1,48 @@
+"""MeshSolid 2.0.6 turned parts and scan merging. Low resolution only."""
+import numpy as np
+import pytest
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+from meshsolid.demo_parts import generate
+from meshsolid.occ_util import check, shape_to_trimesh
+from meshsolid.turned import TurnedError, revolve_section, section_of
+
+
+def _cylinder(radius, z0, height):
+    return BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, z0), gp_Dir(0, 0, 1)), radius, height).Shape()
+
+
+def test_stepped_shaft_section_matches_diameters_and_revolves():
+    shape = BRepAlgoAPI_Fuse(_cylinder(10, 0, 30), _cylinder(7, 30, 15)).Shape()
+    mesh = shape_to_trimesh(shape, lin=1.2, ang=0.55)
+    section = section_of(mesh)
+    radii = {round(row["r_mm"], 2) for row in section["section"]}
+    assert 10.0 in radii and 7.0 in radii
+    assert all(abs(row["r_mm"] - (10.0 if row["r_mm"] > 8 else 7.0)) <= 0.05 for row in section["section"])
+    z_main = [row["z_mm"] for row in section["section"] if row["r_mm"] > 8]
+    z_end = [row["z_mm"] for row in section["section"] if row["r_mm"] < 8]
+    assert max(z_main) - min(z_main) == pytest.approx(30, abs=0.05)
+    assert max(z_end) - min(z_end) == pytest.approx(15, abs=0.05)
+    assert section["area_change"] <= 0.05
+    assert check(revolve_section(section))
+
+
+def test_a_housing_is_not_turned():
+    part = generate("thin_walled_housing", noise=0.0, tilt_deg=0.0, resolution="low")
+    with pytest.raises(TurnedError, match="not axisymmetric"):
+        section_of(part["mesh"])
+
+
+def test_snap_refuses_a_section_whose_area_would_move():
+    from meshsolid.turned import snap_profile
+    z = np.linspace(0, 10, 21)
+    radius = 5 + 0.4 * np.sin(z)
+    _kept, snapped, change = snap_profile(z, radius, tol_mm=2.0)
+    assert snapped is False or change <= 0.05
+
+
+def test_a_mesh_without_vertices_is_a_clear_error():
+    with pytest.raises(TurnedError, match="vertices"):
+        section_of(None)
