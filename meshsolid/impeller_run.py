@@ -121,7 +121,7 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
     stub, cap = scan_only(P, dv, faces, float(Ql[:, 2].min()), float(Ql[:, 2].max()), 0.5 * bore)
     ring_mask = np.zeros(len(mesh.vertices), bool)
     ring_mm = getattr(pr, "backface_ring_mm", None)
-    if ring_mm:
+    if ring_mm is not None or getattr(pr, "backface_ring", False):
         from .balance_ring import BackfaceRingError, detect_backface_ring
         try:
             ring = detect_backface_ring(np.asarray(mesh.vertices, float), F.a0, F.u, ring_mm,

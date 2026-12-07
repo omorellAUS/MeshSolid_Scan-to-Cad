@@ -192,11 +192,9 @@ def main(argv=None):
     for m in a.measure:
         k, v = m.split("=")
         meas[k] = float(v)
-    ring_mm = a.backface_ring_mm
-    if a.backface_ring and ring_mm is None:
-        ring_mm = 30.0
     p = Params(tol=a.tol, sharp_deg=a.sharp_deg, round_tol=a.round_tol, do_round=not a.no_round, max_tools=a.max_tools, builder=a.builder, split_bodies=not a.no_split_bodies,
-               backface_ring_mm=ring_mm,
+               backface_ring=bool(a.backface_ring) or a.backface_ring_mm is not None,
+               backface_ring_mm=a.backface_ring_mm,
                balance_cuts=a.balance_cuts, rim_slots=a.rim_slots, gears=a.gears, gear_build=a.gear_build,
                impeller=a.impeller, normalise=a.normalise, screws=a.screws, bearing_build=a.bearing_build, notes=tuple(a.note),
                time_budget_s=a.time_budget, accuracy=a.accuracy, mesh_source=a.mesh_source, parts_csv=a.parts,

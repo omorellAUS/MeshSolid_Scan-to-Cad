@@ -68,6 +68,7 @@ class Params:
     balance_area_cap_mm2: float = 2500.0
     # None = off. A positive width disregards that many mm of the back face, inward from the rim.
     backface_ring_mm: float | None = None
+    backface_ring: bool = False  # on with no width: scale to min(30 mm, 0.25 * outer radius)
     fuse_bench: bool = False         # opt-in OpenCASCADE parallel/glue timings; off leaves the default solid
     # Per-stage caps (seconds). With a run budget the cap is shortened to the time still left.
     stage_limits: dict = field(default_factory=lambda: {
@@ -732,7 +733,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     rep["tolerance"] = {"tol": tol, "noise_sigma_est": sigma, "exact_mesh_detected": exact, "auto": pr.tol is None}
     CURRENT["backface_ring_mask"] = None
     ring_mm = getattr(pr, "backface_ring_mm", None)
-    if ring_mm:
+    if ring_mm is not None or getattr(pr, "backface_ring", False):
         from .balance_ring import BackfaceRingError, detect_backface_ring
         from .metrology import rotation_axis
         try:
