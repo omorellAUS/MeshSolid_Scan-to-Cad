@@ -14,6 +14,45 @@ SCALES = (1.0, 0.75, 0.5, 0.25)
 GROUP_TIMEOUT_S = 12.0
 
 
+def fillet_edges_near(shape, points, radius, tolerance_mm=1.2, timeout_s=8.0):
+    """Fillet concave edges whose midpoint lies near one of ``points``."""
+    if shape is None:
+        raise ValueError("fillet_edges_near needs a solid")
+    targets = np.asarray(points, float)
+    if targets.ndim != 2 or targets.shape[1] != 3 or len(targets) == 0:
+        raise ValueError("fillet targets must be Nx3 points")
+    current = shape
+    applied = 0
+    for edge in _concave_edges(shape):
+        if float(np.linalg.norm(targets - edge["mid"], axis=1).min()) > float(tolerance_mm):
+            continue
+        trial = _try_fillet(current, edge["edge"], float(radius), timeout_s)
+        if trial is None:
+            continue
+        current = trial
+        applied += 1
+    if applied == 0:
+        raise RuntimeError(f"no concave edge near the targets accepted a {float(radius):.3f} mm fillet")
+    return current
+
+
+def fillet_concave_edges(shape, radius, limit=4, timeout_s=8.0):
+    """Put ``radius`` on up to ``limit`` concave edges. Raises if none can be built."""
+    if shape is None:
+        raise ValueError("fillet_concave_edges needs a solid")
+    current = shape
+    applied = 0
+    for edge in _concave_edges(shape)[: int(limit)]:
+        trial = _try_fillet(current, edge["edge"], float(radius), timeout_s)
+        if trial is None:
+            continue
+        current = trial
+        applied += 1
+    if applied == 0:
+        raise RuntimeError(f"no concave edge accepted a {float(radius):.3f} mm fillet")
+    return current
+
+
 def detect_fillet_chains(mesh, min_length_mm=3.0, radius_limits=(0.4, 12.0)):
     """Concave internal junctions and one fitted radius each. No solid is built."""
     if mesh is None or len(getattr(mesh, "vertices", [])) < 8 or len(getattr(mesh, "faces", [])) < 4:
@@ -93,8 +132,12 @@ def _chain_from_planes(plane_a, plane_b, vertices, hull, min_length, radius_limi
         inside = False
     if not inside:
         return None
-    radius, residual, kind = _fit_radius(points, point, direction)
+    radius, residual, kind, centre_distance = _fit_radius(points, point, direction)
     low, high = radius_limits
+    # A rolling-ball fillet's centre sits about one radius off the sharp corner. A cylinder
+    # that only looks locally flat puts the centre much further away.
+    if radius > 0 and not (0.8 * radius <= centre_distance <= 2.2 * radius):
+        return None
     if not (low <= radius <= high) or residual > 0.35 * max(radius, 0.2):
         return {"fitted_radius_mm": None, "confidence": 0.0, "length_mm": round(span, 3),
                 "kind": kind, "axis_point": station.tolist(), "axis_dir": direction.tolist(),
@@ -117,7 +160,7 @@ def _fit_radius(points, origin, direction):
     centre = coef[:2]
     radius = float(np.sqrt(max(coef[2] + centre @ centre, 0.0)))
     residual = float(np.abs(np.linalg.norm(quad - centre, axis=1) - radius).mean())
-    return radius, residual, "cylinder"
+    return radius, residual, "cylinder", float(np.linalg.norm(centre))
 
 
 def apply_ladder(shape, mesh, mode="off", skip_points=None, le_tip=None, timeout_s=GROUP_TIMEOUT_S):

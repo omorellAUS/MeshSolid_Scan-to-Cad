@@ -163,7 +163,25 @@ _BUILDERS = {
 }
 
 
-def generate(family, seed=0, variant=0, noise=0.02, tilt_deg=3.0, resolution="low"):
+def _fillet_loci(family, scale):
+    """Points on the concave edges that receive the known-radius fillet."""
+    s = float(scale)
+    if family == "thin_walled_housing":
+        length, width, height, wall = 46.0 * s, 34.0 * s, 18.0 * s, 3.5 * s
+        z = 0.5 * (wall + height)
+        return [(wall, wall, z), (length - wall, wall, z), (wall, width - wall, z),
+                (length - wall, width - wall, z)]
+    if family == "bent_sheet_bracket":
+        wall, width = 2.4 * s, 16.0 * s
+        return [(wall, 0.5 * width, wall)]
+    if family == "lever":
+        raise ValueError("the lever hub is a cylinder, so a constant-radius plane fillet is not recovered from it")
+    if family == "casting_with_drafts":
+        raise ValueError("the casting's concave edge does not accept a constant-radius fillet")
+    raise ValueError(f"{family} has no known-radius fillet; use housing or the bent bracket")
+
+
+def generate(family, seed=0, variant=0, noise=0.02, tilt_deg=3.0, resolution="low", fillet_mm=0.0):
     if family not in _BUILDERS:
         raise KeyError(f"unknown demo family {family!r}; expected one of {', '.join(FAMILIES)}")
     if resolution not in RESOLUTION:
@@ -171,6 +189,9 @@ def generate(family, seed=0, variant=0, noise=0.02, tilt_deg=3.0, resolution="lo
     try:
         scale = _scale(seed, variant)
         shape = _BUILDERS[family](scale)
+        if float(fillet_mm) > 0:
+            from .fillet_ladder import fillet_edges_near
+            shape = fillet_edges_near(shape, _fillet_loci(family, scale), float(fillet_mm))
         from .occ_util import shape_to_trimesh
         lin, ang = RESOLUTION[resolution]
         mesh = shape_to_trimesh(shape, lin=lin, ang=ang)
@@ -186,10 +207,13 @@ def generate(family, seed=0, variant=0, noise=0.02, tilt_deg=3.0, resolution="lo
         axis = np.array([0.15, 0.95, 0.05])
         axis = axis / np.linalg.norm(axis)
         mesh.apply_transform(trimesh.transformations.rotation_matrix(np.radians(float(tilt_deg)), axis))
-    return {"id": f"{family}_v{int(variant)}_s{int(seed)}", "family": family, "variant": int(variant),
-            "seed": int(seed), "noise_mm": float(noise), "tilt_deg": float(tilt_deg),
-            "resolution": resolution, "scale": scale, "vertices": int(len(mesh.vertices)),
-            "faces": int(len(mesh.faces)), "mesh": mesh}
+    record = {"id": f"{family}_v{int(variant)}_s{int(seed)}", "family": family, "variant": int(variant),
+              "seed": int(seed), "noise_mm": float(noise), "tilt_deg": float(tilt_deg),
+              "resolution": resolution, "scale": scale, "vertices": int(len(mesh.vertices)),
+              "faces": int(len(mesh.faces)), "mesh": mesh}
+    if float(fillet_mm) > 0:
+        record["fillet_radius_mm"] = float(fillet_mm)
+    return record
 
 
 def iter_parts(variants=1, seed=0, noise=0.02, tilt_deg=3.0, resolution="low", families=None):
