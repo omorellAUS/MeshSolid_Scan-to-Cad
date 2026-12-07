@@ -164,7 +164,7 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
                           f"exclusions={n_ex}) "
                           + ("is wider than the class and is not applied"
                              if wider else "is inside the class and is not applied"))
-    from .accuracy import hold_class_limit
+    from .accuracy import hold_class_limit, stamp_gate
     accepted = hold_class_limit(
         float(vd["rms"]) <= class_rms + 1e-9 and float(vd["p95"]) <= class_p95 + 1e-9,
         vd["rms"], vd["p95"], class_rms, class_p95)
@@ -209,6 +209,9 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
             rep["verdict"]["plain"] = rep["deviation"]["acceptance"].get("summary")
     except Exception as _e:  # noqa: BLE001
         rep["verdict"] = {"error": f"{type(_e).__name__}: {_e}"}
+    stamp_gate(rep.get("deviation", {}).get("acceptance") or {}, rep.get("accuracy") or {})
+    if isinstance(rep.get("verdict"), dict):
+        stamp_gate(rep["verdict"], rep.get("accuracy") or {})
     try:
         from .support_gate import solid_to_scan, merge_into_verdict
         he_zones = []

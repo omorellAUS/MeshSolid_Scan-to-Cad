@@ -822,6 +822,8 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     accept_rms = _gates["rms_limit"]
     accept_p95 = _gates["p95_limit"]
     rep["accuracy"] = _gates
+    from .accuracy import stamp_gate
+    stamp_gate(rep, _gates)
 
     rep["stages"]["load_repair"] = asdict(mrep)
     rep["mesh"] = {"vertices": len(mesh.vertices), "faces": len(mesh.faces),
@@ -1504,6 +1506,9 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                                 rule=rep["deviation"]["acceptance"].get("basis") or "")
             if isinstance(rep.get("verdict"), dict):
                 rep["verdict"]["plain"] = rep["deviation"]["acceptance"].get("summary")
+        stamp_gate(rep.get("deviation", {}).get("acceptance") or {}, rep.get("accuracy") or {})
+        if isinstance(rep.get("verdict"), dict):
+            stamp_gate(rep["verdict"], rep.get("accuracy") or {})
         if b is not None and getattr(b, "shape", None) is not None:
             try:
                 from .solid_check import assess_shape

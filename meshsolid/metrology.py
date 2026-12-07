@@ -1365,6 +1365,15 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
         st["pct_excluded"] = sm["pct_excluded"]
         st["excluded_over_5pct"] = bool(float(sm["pct_excluded"]) > 5.0)
         st["spec_version"] = vd["target"].get("spec_version") or _spec.get("spec_version")
+        try:
+            _acc_src = conv0 if isinstance(conv0, dict) else (json.loads(Path(conv0).read_text()) if conv0 else {})
+            _acc = (_acc_src or {}).get("accuracy") or {}
+        except (OSError, ValueError, TypeError):
+            _acc = {}
+        if _acc.get("class_rms_mm") is not None or "gate_overridden" in _acc:
+            st["gate_overridden"] = bool(_acc.get("gate_overridden"))
+            st["class_rms_mm"] = _acc.get("class_rms_mm")
+            st["class_p95_mm"] = _acc.get("class_p95_mm")
         if spec_version == "v3":
             from .exclusions import hand_entered_volume_mm3, volume_check
             length = None

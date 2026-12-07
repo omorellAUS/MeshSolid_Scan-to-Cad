@@ -113,12 +113,14 @@ def resolve_gates(accuracy: str | None, tol: float,
     if accept_p95 is not None:
         p95 = float(accept_p95)
         basis += f"; overridden accept_p95={accept_p95}"
+    overridden = accept_rms is not None or accept_p95 is not None
     return {
         "class": cls,
         "rms_limit": float(rms),
         "p95_limit": float(p95),
         "class_rms_mm": float(row["rms_mm"]),
         "class_p95_mm": float(row["p95_mm"]),
+        "gate_overridden": overridden,
         "tol": tol_f,
         "basis": basis,
         "fixed": True,
@@ -126,6 +128,16 @@ def resolve_gates(accuracy: str | None, tol: float,
         "recomputed_from_mesh": False,
         "retired_machined_rms_mm": RETIRED_MACHINED_RMS_MM,
     }
+
+
+def stamp_gate(target, gates):
+    """Copy the override flag and the original class limits onto a result dict."""
+    if not isinstance(target, dict) or not isinstance(gates, dict):
+        return target
+    target["gate_overridden"] = bool(gates.get("gate_overridden"))
+    target["class_rms_mm"] = gates.get("class_rms_mm")
+    target["class_p95_mm"] = gates.get("class_p95_mm")
+    return target
 
 
 def hold_class_limit(accepted: bool, rms: float | None, p95: float | None,
