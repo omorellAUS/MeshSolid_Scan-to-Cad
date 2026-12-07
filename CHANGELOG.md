@@ -1,3 +1,14 @@
+# MeshSolid 2.0.5
+
+Fillets that do not fail. Opt-in. Not a release. `--fillets` defaults to `off`.
+
+- Concave internal junctions are detected on the scan and fitted with one cylinder radius and a confidence.
+- `--fillets ladder` tries each chain alone, then the successes together, then 75/50/25 percent. Each attempt has a 12 second limit. An invalid result is rolled back. The unfilleted solid is kept if nothing builds.
+- The report lists fitted radius, applied radius, and status (`applied`, `reduced`, `skipped` with a reason, or `timed out`). The add-in shows one totals line.
+- The ladder runs on `--builder prismatic` and on the impeller build. Leading-edge tips and balance cuts are skipped.
+
+Known limitations: not verified on the light bracket or on Stage 3. One radius per chain. The lever hub is a cylinder, so this fitter does not recover a fillet there. The casting's concave edge does not accept a constant-radius fillet. Housing recovers 2.0 mm and the bent bracket recovers 1.5 mm on low-resolution meshes. Gate class constants are still provisional. `split_and_keep` is still a stub. `_APPROX` is still a convex hull. `--fuse-fast` is still unverified on Stage 3.
+
 # MeshSolid 2.0.4
 
 Prismatic auto-construct, opt-in. Not a release. `auto` is unchanged.
