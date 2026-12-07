@@ -1,3 +1,13 @@
+# MeshSolid 2.0.4
+
+Prismatic auto-construct, opt-in. Not a release. `auto` is unchanged.
+
+- `--builder prismatic` writes a build plan before any solid: direction, section heights, holes and patterns, cross holes, slanted faces, and drafts. Each step is one snapped sketch. A snap that moves the section area by more than 5% is refused. A hole, pocket, boss, cross hole, draft, or slanted face is kept only when it lowers the deviation.
+- A part that is not prismatic, or a prismatic solid that cannot be built, records `prismatic_error` and continues on the existing auto path.
+- `python scripts/score_demo_parts.py --families thin_walled_housing,lever,bent_sheet_bracket,casting_with_drafts` scores those parts with the prismatic builder and prints feature recall.
+
+Known limitations: the light-bracket check (one valid solid, volume within 1%, 95% of points within ±0.1 mm) is Olly's PC run. Low-resolution demo meshes are coarser than 0.1 mm. Feature recall is on those synthetic families only. Gate class constants are still provisional. `split_and_keep` is still a stub. `_APPROX` is still a convex hull. `--fuse-fast` is still unverified on Stage 3.
+
 # MeshSolid 2.0.3
 
 Review fixes on 2.0.2, then an opt-in faster fuse and an approximate solid. Pre-release. 2.0.2 commit is `2d41101f` (merge of PR #7).

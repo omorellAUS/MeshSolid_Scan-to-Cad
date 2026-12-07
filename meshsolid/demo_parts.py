@@ -230,12 +230,22 @@ def summarize_report(part, rep):
             "rms_capped": metrics.get("rms_capped", m2s_x.get("rms", m2s.get("rms"))),
             "unsupported_solid_pct": (rep or {}).get("unsupported_solid_pct", (rep or {}).get("missing_material_pct")),
             "missing_material_pct": (rep or {}).get("missing_material_pct", (rep or {}).get("unsupported_solid_pct")),
-            "faces": part.get("faces"), "resolution": part.get("resolution")}
+            "faces": part.get("faces"), "resolution": part.get("resolution"),
+            "feature_recall": _feature_recall(part, rep)}
+
+
+def _feature_recall(part, rep):
+    expected = EXPECTED_FEATURES.get(part.get("family"))
+    plan = (rep or {}).get("build_plan") or {}
+    if not expected or not plan.get("prismatic"):
+        return None
+    from .prismatic import feature_recall
+    return round(feature_recall(plan.get("features") or [], expected), 3)
 
 
 def format_table(rows):
     cols = ("family", "variant", "status", "end_reason", "failing_stage", "valid_solid",
-            "rms_uncapped", "rms_capped", "missing_material_pct")
+            "rms_uncapped", "rms_capped", "missing_material_pct", "feature_recall")
     show = [["" if row.get(c) is None else str(row.get(c)) for c in cols] for row in rows]
     widths = [len(c) for c in cols]
     for cells in show:
