@@ -54,7 +54,8 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
     try:
         import os
         fuse_bench = bool(getattr(pr, "fuse_bench", False) or os.environ.get("MESHSOLID_FUSE_BENCH") == "1")
-        shape, binfo = I.build(spec, bore, log=_build_log, fuse_bench=fuse_bench)
+        shape, binfo = I.build(spec, bore, log=_build_log, fuse_bench=fuse_bench,
+                               fuse_fast=bool(getattr(pr, "fuse_fast", False)))
     finally:
         imp["build_log"] = _blog[-200:]
     imp["build"] = binfo

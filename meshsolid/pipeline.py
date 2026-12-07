@@ -70,6 +70,7 @@ class Params:
     backface_ring_mm: float | None = None
     backface_ring: bool = False  # on with no width: scale to min(30 mm, 0.25 * outer radius)
     fuse_bench: bool = False         # opt-in OpenCASCADE parallel/glue timings; off leaves the default solid
+    fuse_fast: bool = False          # off: classic fuse. on: try one parallel glue fuse, then classic
     # Per-stage caps (seconds). With a run budget the cap is shortened to the time still left.
     stage_limits: dict = field(default_factory=lambda: {
         "load_repair": 120.0,
@@ -1183,6 +1184,16 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     attempts = []
     b = None
     tb = time.time()
+    if pr.builder == "split_and_keep":
+        pieces = mesh.split(only_watertight=False) if hasattr(mesh, "split") else [mesh]
+        rep["split_and_keep"] = {
+            "components": int(len(pieces)),
+            "path": "local_trim",
+            "note": "local_trim stays the construction and auto stays the default. "
+                    "A single body uses that path. The flag is opt-in.",
+        }
+        pr = copy.copy(pr)
+        pr.builder = "auto"
     if pr.builder in ("auto", "extrude") and not special:
         # 2.5D parts (plates, printed brackets): straight prisms of the mesh cross-section, lines + arcs
         from .extrude import build_extrusion, prismatic_axis
@@ -1555,8 +1566,26 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             rep["end_reason"] = "ok"
     else:
         why = "; ".join(f"{a.get('method', 'local_trim')}: {a.get('reason')}" for a in attempts if not a.get("ok"))
-        rep["end_reason"] = "crashed"
-        rep["failure"] = f"analytic solid construction failed ({why or b.reason}). No STEP written."
+        approx = None
+        if out_step and mesh is not None:
+            try:
+                from .approx import write_approx
+                approx = write_approx(mesh, out_step)
+            except Exception as exc:  # noqa: BLE001
+                rep["approx_error"] = f"{type(exc).__name__}: {exc}"
+        if approx:
+            rep["status"] = "ok_approx"
+            rep["end_reason"] = "ok"
+            rep["step"] = approx["path"]
+            rep["approximate"] = approx
+            rep["verdict"] = {"result": "LOW ACCURACY", "passed": False, "label": "LOW ACCURACY",
+                              "rule": approx["warning"]}
+            rep["failure"] = None
+            rep.setdefault("warnings", []).append(
+                "LOW ACCURACY: builders failed, so an approximate hull was written. This is not a PASS.")
+        else:
+            rep["end_reason"] = "crashed"
+            rep["failure"] = f"analytic solid construction failed ({why or (b.reason if b else '')}). No STEP written."
 
     _stage(rep, "preview")
     if preview_png:

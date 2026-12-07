@@ -10,6 +10,8 @@ Review fixes on 2.0.2, then a faster fuse and an approximate solid, both off unl
 
 Known limitations: p95 = 2 × rms assumes a light tail. Engine and Metrology balance-cut counts can differ. The ring default still needs Olly's sign-off. Class limits are still provisional.
 
+- `--fuse-fast` (off by default) tries one parallel glue fuse, then the classic fuse. It has not been timed on Stage 3. `--builder split_and_keep` is opt-in: it counts connected bodies, then uses the same path as `auto`. If every builder fails, a convex-hull `<name>_APPROX.step` is written with verdict LOW ACCURACY, never PASS. That hull is not a fitted solid. Stage 3 timing stays on Olly's PC (`docs/2.0.3_architecture.md`).
+
 # MeshSolid 2.0.2
 
 Provisional fixed gate classes, Metrology fixes, and synthetic test parts. Stage 3 fuse geometry is unchanged. Gate numbers await Olly's repeat-scan sign-off.

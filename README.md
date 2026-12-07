@@ -4,7 +4,7 @@ MeshSolid is an Autodesk Fusion 360 add-in and a standalone Python engine that t
 
 Generic quad remeshers leave the scan as another mesh. The quads can still be noisy, non-manifold, or a long way from a solid a CAD system can edit and machine. MeshSolid fits surfaces, builds one validated solid, and measures it under a fixed tolerance class. A run that misses its class stays a failure: the report says why, and Fusion imports nothing.
 
-The current package version is **2.0.2**, recorded in `meshsolid/__init__.py`, `fusion_addin/MeshSolid/MeshSolid.manifest`, and `package.xml` (GPL-3.0-or-later). See `CHANGELOG.md`.
+The current package version is **2.0.3**, recorded in `meshsolid/__init__.py`, `fusion_addin/MeshSolid/MeshSolid.manifest`, and `package.xml` (GPL-3.0-or-later). See `CHANGELOG.md`. This branch is not a published release.
 
 ## Current release (2.0.1)
 

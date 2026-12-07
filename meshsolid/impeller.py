@@ -1464,7 +1464,7 @@ def _splitter_region(spec, p_split, vr=(-0.3, 1.3), n=60):
 
 
 def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=True, floor=True, floor_delta=0.4,
-          fuse_bench=False):
+          fuse_bench=False, fuse_fast=False):
     """Hub (revolved profile) + N blades (slab trimmed to the blade envelope, patterned), fused into one
     solid.  Returns (shape, info)."""
     import time
@@ -1602,9 +1602,15 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
     else:
         blades = pattern(blade)
     def _fuse_base_blades():
-        fu = BRepAlgoAPI_Fuse(base, blades)
-        fu.Build()
-        return fu.Shape()
+        # Default stays one classic BRepAlgoAPI_Fuse(base, blades). --fuse-fast is opt-in.
+        if fuse_fast:
+            from .fuse_fast import fuse_shapes
+            shape_f, how = fuse_shapes(base, blades, fast=True)
+        else:
+            shape_f = BRepAlgoAPI_Fuse(base, blades).Shape()
+            how = "classic"
+        spec.info["fuse_fast"] = {"requested": bool(fuse_fast), "used": how}
+        return shape_f
     shape = fuse_prof.call("fuse_base_blades", _fuse_base_blades)
     log(f"[impeller] fused ({time.time() - t0:.1f}s) valid={BRepCheck_Analyzer(shape).IsValid()}")
     log("[impeller] fuse profile\n" + fuse_prof.format_table())

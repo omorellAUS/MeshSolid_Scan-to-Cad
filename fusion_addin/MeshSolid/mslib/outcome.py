@@ -81,6 +81,12 @@ def explain(rc, rep, log_path, timeout_s=None, step_path=None):
     if vl:
         dl = (dl + "\n" + vl) if dl else vl
     step = rep.get("step") or step_path
+    if status == "ok_approx" and step and os.path.exists(step):
+        return dict(kind="approx", title="Approximate solid", importable=True, step=step,
+                    message=("LOW ACCURACY. This STEP is an approximate solid (file name ends in _APPROX). "
+                             "It is not a pass against the selected class. "
+                             + (rep.get("approximate") or {}).get("warning", "")),
+                    hint="Check the approximate area and volume in the report before machining or printing from it.")
     if status == "ok" and step and os.path.exists(step):
         return dict(kind="ok", title="Solid ready", importable=True, step=step,
                     message=("The engine built one valid solid within its own deviation limits (engine-limit result); "
