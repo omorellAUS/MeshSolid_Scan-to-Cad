@@ -107,6 +107,25 @@ def test_addin_shows_the_fillet_summary():
     assert module.fillet_line({}) is None
 
 
+def test_a_balance_cut_is_not_filleted():
+    sharp, _mesh = _pocket(0.0)
+    _filleted, mesh = _pocket(2.0)
+    chains = detect_fillet_chains(mesh)[:1]
+    built, report = fillet_ladder(sharp, chains, skip_points=[chains[0]["axis_point"]])
+    assert check(built)
+    assert report["chains"][0]["status"] == "skipped"
+    assert report["chains"][0]["reason"] == "balance cut"
+
+
+def test_fillets_off_does_not_change_the_solid():
+    from meshsolid.fillet_ladder import apply_ladder
+    from meshsolid.pipeline import Params
+    sharp, mesh = _pocket(0.0)
+    same, report = apply_ladder(sharp, mesh, "off")
+    assert same is sharp and report is None
+    assert Params().fillets == "off"
+
+
 def test_detection_rejects_an_empty_mesh():
     with pytest.raises(ValueError, match="vertices"):
         detect_fillet_chains(None)

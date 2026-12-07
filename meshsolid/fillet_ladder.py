@@ -120,6 +120,23 @@ def _fit_radius(points, origin, direction):
     return radius, residual, "cylinder"
 
 
+def apply_ladder(shape, mesh, mode="off", skip_points=None, le_tip=None, timeout_s=GROUP_TIMEOUT_S):
+    """Run the ladder when ``mode`` is ``ladder``. Any other mode leaves the solid unchanged."""
+    if mode != "ladder":
+        return shape, None
+    if shape is None:
+        return None, {"error": "no solid to fillet", "chains": [], "totals": _empty_totals()}
+    try:
+        chains = detect_fillet_chains(mesh)
+    except ValueError as exc:
+        return shape, {"error": str(exc), "chains": [], "totals": _empty_totals()}
+    return fillet_ladder(shape, chains, timeout_s=timeout_s, skip_points=skip_points, le_tip=le_tip)
+
+
+def _empty_totals():
+    return {"chains": 0, "applied": 0, "reduced": 0, "skipped": 0, "timed_out": 0}
+
+
 def fillet_ladder(shape, chains, timeout_s=GROUP_TIMEOUT_S, scales=SCALES, skip_points=None, le_tip=None):
     """Fillet ``chains`` onto ``shape``. Returns ``(shape, report)``. The input solid is kept if every attempt fails."""
     if shape is None:
