@@ -141,6 +141,8 @@ def main(argv=None):
                          "Fails with a clear message when the part has no axisymmetric back face.")
     ap.add_argument("--backface-ring-mm", type=float, default=None,
                     help="width of that ring in mm, measured inward from the outer edge (implies --backface-ring)")
+    ap.add_argument("--fuse-fast", action="store_true",
+                    help="try one parallel glue fuse for the impeller, then the classic fuse if that is not one valid solid. Off by default.")
     ap.add_argument("--fuse-bench", action="store_true",
                     help="opt-in: time OpenCASCADE parallel and glue options on the impeller fuse. "
                          "Off by default. The default solid is unchanged.")
@@ -148,7 +150,8 @@ def main(argv=None):
     ap.add_argument("--round-tol", type=float, default=0.03)
     ap.add_argument("--no-split-bodies", action="store_true",
                     help="treat a multi-body STL as one mesh (default: build each connected body, multi-body STEP)")
-    ap.add_argument("--builder", choices=["auto", "extrude", "local", "revolve", "cell"], default="auto")
+    ap.add_argument("--builder", choices=["auto", "extrude", "local", "revolve", "cell", "split_and_keep"], default="auto",
+                    help="opt-in. Counts connected bodies, then uses the auto/local_trim path. It does not drop pieces. auto stays the default.")
     ap.add_argument("--rim-slots", choices=["auto", "on", "off"], default="auto",
                     help="flat-floored end-face pockets open to the rim: auto = cut each confident slot on non-impellers; on a recognised impeller auto does not cut (end-face features go through face_features)")
     ap.add_argument("--balance-cuts", choices=["auto", "on", "off"], default="auto",
@@ -192,16 +195,14 @@ def main(argv=None):
     for m in a.measure:
         k, v = m.split("=")
         meas[k] = float(v)
-    ring_mm = a.backface_ring_mm
-    if a.backface_ring and ring_mm is None:
-        ring_mm = 30.0
     p = Params(tol=a.tol, sharp_deg=a.sharp_deg, round_tol=a.round_tol, do_round=not a.no_round, max_tools=a.max_tools, builder=a.builder, split_bodies=not a.no_split_bodies,
-               backface_ring_mm=ring_mm,
+               backface_ring=bool(a.backface_ring) or a.backface_ring_mm is not None,
+               backface_ring_mm=a.backface_ring_mm,
                balance_cuts=a.balance_cuts, rim_slots=a.rim_slots, gears=a.gears, gear_build=a.gear_build,
                impeller=a.impeller, normalise=a.normalise, screws=a.screws, bearing_build=a.bearing_build, notes=tuple(a.note),
                time_budget_s=a.time_budget, accuracy=a.accuracy, mesh_source=a.mesh_source, parts_csv=a.parts,
                balance_depth_cap_mm=a.balance_depth_cap, balance_area_cap_mm2=a.balance_area_cap,
-               fuse_bench=a.fuse_bench)
+               fuse_bench=a.fuse_bench, fuse_fast=a.fuse_fast)
     rep, *_ = run(a.input, a.output, a.report, p, a.deviation_ply, a.preview, meas or None)
     if rep.get("input_error"):
         print("status: failed")

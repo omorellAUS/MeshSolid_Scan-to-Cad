@@ -20,20 +20,27 @@ from scipy.spatial import cKDTree
 DEFAULTS = {"support_mm": 0.2, "boundary_margin_mm": 1.5, "max_unsupported_pct": 0.5, "n_samples": 200000,
             "patch_link_mm": 2.0}
 
-# missing_material_pct is the percentage of the solid surface the scan does not
-# back beyond the support tolerance (unsupported_pct). Samples next to an open
-# scan boundary, and samples on an excluded or hand-entered feature, are left
-# out. It is unbacked solid, not extra stock on the scan.
+# unsupported_solid_pct is the percentage of the solid surface the scan does not
+# back beyond the support tolerance. Samples next to an open scan boundary, and
+# samples on an excluded or hand-entered feature, are left out. It is unbacked
+# solid, not extra stock on the scan.
+# missing_material_pct is the 2.0.2 name, kept as a JSON alias for this release only.
 MISSING_MATERIAL_DOC = (
-    "missing_material_pct is the percentage of the solid surface that the scan does not "
+    "unsupported_solid_pct is the percentage of the solid surface that the scan does not "
     "back beyond the support tolerance (support_gate unsupported_pct). Samples next to an "
     "open scan boundary and samples on an excluded or hand-entered feature are left out. "
-    "It is unbacked solid: material the solid claims that the scan does not support."
+    "It is unbacked solid. missing_material_pct is the same number, kept as an alias for "
+    "the 2.0.3 release only."
 )
 
 
-def missing_material_pct(gate):
+def unsupported_solid_pct(gate):
     """Unbacked-solid percentage, or None when the support gate did not produce one."""
+    return missing_material_pct(gate)
+
+
+def missing_material_pct(gate):
+    """2.0.2 name. Same number as ``unsupported_solid_pct``."""
     if not isinstance(gate, dict) or "unsupported_pct" not in gate:
         return None
     try:
@@ -54,15 +61,16 @@ def attach_missing_material(rep, gate=None):
         src = (rep.get("deviation") or {}).get("solid_to_scan_gate") if isinstance(rep.get("deviation"), dict) else None
     if src is None and isinstance(rep.get("stats"), dict):
         src = rep["stats"].get("solid_to_scan_gate")
-    pct = missing_material_pct(src)
-    rep["missing_material_pct"] = pct
+    pct = unsupported_solid_pct(src)
+    for key in ("unsupported_solid_pct", "missing_material_pct"):
+        rep[key] = pct
     rep["missing_material_definition"] = MISSING_MATERIAL_DOC
-    if isinstance(rep.get("deviation"), dict):
-        rep["deviation"]["missing_material_pct"] = pct
-    if isinstance(rep.get("stats"), dict):
-        rep["stats"]["missing_material_pct"] = pct
-    if isinstance(rep.get("verdict"), dict):
-        rep["verdict"]["missing_material_pct"] = pct
+    rep["unsupported_solid_alias"] = "missing_material_pct is the 2.0.2 name and matches unsupported_solid_pct for this release"
+    for block_name in ("deviation", "stats", "verdict"):
+        block = rep.get(block_name)
+        if isinstance(block, dict):
+            block["unsupported_solid_pct"] = pct
+            block["missing_material_pct"] = pct
     return pct
 
 

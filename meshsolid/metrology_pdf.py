@@ -142,8 +142,14 @@ def statistics_rows(stats, pass_tol):
              f"{_fmt(stats.get('max_plus'), signed=True)} / {_fmt(stats.get('max_minus'), signed=True)}"],
             [f"within ±{float(pass_tol):g} mm", f"{float(stats.get('within_pass_pct', 0)):.2f} %"],
         ]
-    if stats.get("missing_material_pct") is not None:
-        rows.append(["missing material", f"{float(stats['missing_material_pct']):.2f} % of the solid unbacked"])
+    if stats.get("class_rms_mm") is not None:
+        rows.append(["class limit (original)",
+                     f"rms {float(stats['class_rms_mm']):.3f} / p95 {float(stats.get('class_p95_mm') or 0):.3f} mm"])
+    if "gate_overridden" in stats:
+        rows.append(["gate overridden", "yes" if stats.get("gate_overridden") else "no"])
+    _solid = stats.get("unsupported_solid_pct", stats.get("missing_material_pct"))
+    if _solid is not None:
+        rows.append(["unsupported solid", f"{float(_solid):.2f} % of the solid unbacked"])
     uf = stats.get("user_face_exclusions") or {}
     if uf.get("n_points"):
         rows.append(["user face selection (not in the 5 %)", uf.get("line") or ""])
@@ -343,8 +349,14 @@ def write_pdf(report, out_dir, dv=None, section=None, path=None):
             ["p95 |d|", _fmt(st.get("p95"))],
             ["max + / max − (inspected)", f"{_fmt(st.get('max_plus'), signed=True)} / {_fmt(st.get('max_minus'), signed=True)}"],
             [f"within ±{pass_tol:g} mm (beyond-cap dropped, 1.0.1)", f"{st.get('within_pass_pct', 0):.2f} %"]]
-    if st.get("missing_material_pct") is not None:
-        rows.append(["missing material", f"{float(st['missing_material_pct']):.2f} % of the solid unbacked"])
+    if st.get("class_rms_mm") is not None:
+        rows.append(["class limit (original)",
+                     f"rms {float(st['class_rms_mm']):.3f} / p95 {float(st.get('class_p95_mm') or 0):.3f} mm"])
+    if "gate_overridden" in st:
+        rows.append(["gate overridden", "yes" if st.get("gate_overridden") else "no"])
+    _solid = st.get("unsupported_solid_pct", st.get("missing_material_pct"))
+    if _solid is not None:
+        rows.append(["unsupported solid", f"{float(_solid):.2f} % of the solid unbacked"])
     uf = st.get("user_face_exclusions") or {}
     if uf.get("n_points"):
         rows.append(["user face selection (not in the 5 %)", uf.get("line") or ""])

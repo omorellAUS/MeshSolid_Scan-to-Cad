@@ -219,7 +219,8 @@ def summarize_report(part, rep):
             "failing_stage": _failing_stage(rep), "valid_solid": build.get("valid_solid"),
             "rms_uncapped": metrics.get("rms_uncapped", m2s.get("rms")),
             "rms_capped": metrics.get("rms_capped", m2s_x.get("rms", m2s.get("rms"))),
-            "missing_material_pct": (rep or {}).get("missing_material_pct"),
+            "unsupported_solid_pct": (rep or {}).get("unsupported_solid_pct", (rep or {}).get("missing_material_pct")),
+            "missing_material_pct": (rep or {}).get("missing_material_pct", (rep or {}).get("unsupported_solid_pct")),
             "faces": part.get("faces"), "resolution": part.get("resolution")}
 
 

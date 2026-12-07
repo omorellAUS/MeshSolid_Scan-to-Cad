@@ -23,14 +23,14 @@ from meshsolid.solid_check import valid_solid_record
 import scoreboard
 
 
-def test_version_is_2_0_2():
-    assert __version__ == "2.0.2"
+def test_version_is_2_0_3():
+    assert __version__ == "2.0.3"
     bat = (ROOT / "INSTALL_MeshSolid.bat").read_bytes()
-    assert b"2.0.2" in bat and b"2.0.0" not in bat and b"2.0.1" not in bat
+    assert b"2.0.3" in bat and b"2.0.0" not in bat and b"2.0.1" not in bat and b"2.0.2" not in bat
     assert b"\r\n" in bat and bat.count(b"\n") == bat.count(b"\r\n")
-    assert "2.0.2" in (ROOT / "package.xml").read_text()
-    assert "2.0.2" in (ROOT / "freecad_addin/MeshSolid/package.xml").read_text()
-    assert "2.0.2" in (ROOT / "fusion_addin/MeshSolid/MeshSolid.manifest").read_text()
+    assert "2.0.3" in (ROOT / "package.xml").read_text()
+    assert "2.0.3" in (ROOT / "freecad_addin/MeshSolid/package.xml").read_text()
+    assert "2.0.3" in (ROOT / "fusion_addin/MeshSolid/MeshSolid.manifest").read_text()
 
 
 def test_v1_and_v2_specs_are_unchanged_and_v3_is_tagged():

@@ -1,3 +1,23 @@
+# MeshSolid 2.0.3
+
+Review fixes on 2.0.2, then an opt-in faster fuse and an approximate solid. Pre-release. 2.0.2 commit is `2d41101f` (merge of PR #7).
+
+- Repeat-scan noise uses paired vertex differences along the normal. Point-to-triangle distance was about 25% low when both scans were noisy.
+- Explicit `accept_rms` / `accept_p95` set `gate_overridden` and keep the original class limits on the report, PDF, and PNG.
+- `unsupported_solid_pct` is the unbacked-solid percentage. `missing_material_pct` is the same number for this release.
+- A backface ring with no width is `min(30 mm, 0.25 × outer radius)`. An explicit width is kept.
+- A scan coarser than the 1.2 mm balance-cut link warns that a count of zero can miss cuts.
+
+Known limitations:
+
+- `split_and_keep` is currently a stub. It counts connected bodies, then follows the auto path. It does not build each body on its own or drop failures.
+- `_APPROX` is a convex hull, not a scan-following surface. Verdict is LOW ACCURACY and is never a class pass.
+- `--fuse-fast` is opt-in and not yet verified on Stage 3. That check needs Olly's PC run. The default fuse is unchanged.
+- Gate class constants are still provisional. They are not a fit to a measured noise floor.
+- p95 = 2 × rms assumes a light tail and is wrong for heavy-tailed errors. Engine and Metrology balance-cut counts can differ. A requested backface ring with no width uses min(30 mm, 0.25 × outer radius).
+
+- `--fuse-fast` tries one parallel glue fuse, then the classic fuse. `--builder split_and_keep` is the stub above. If every builder fails, a convex-hull `<name>_APPROX.step` is written.
+
 # MeshSolid 2.0.2
 
 Provisional fixed gate classes, Metrology fixes, and synthetic test parts. Stage 3 fuse geometry is unchanged. Gate numbers await Olly's repeat-scan sign-off.

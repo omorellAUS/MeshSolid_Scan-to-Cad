@@ -11,6 +11,18 @@ from __future__ import annotations
 import numpy as np
 
 DEFAULT_BACKFACE_RING_MM = 30.0
+RING_RADIUS_FRACTION = 0.25
+
+
+def scaled_ring_width(outer_radius_mm, cap_mm=DEFAULT_BACKFACE_RING_MM, fraction=RING_RADIUS_FRACTION):
+    """Default width: min(30 mm, a quarter of the outer radius), so a small part is not eaten."""
+    try:
+        outer = float(outer_radius_mm)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"outer radius must be a number of mm, got {outer_radius_mm!r}") from exc
+    if not np.isfinite(outer) or outer <= 0:
+        raise ValueError(f"outer radius must be positive, got {outer_radius_mm!r}")
+    return float(min(float(cap_mm), fraction * outer))
 
 
 class BackfaceRingError(ValueError):
@@ -20,7 +32,7 @@ class BackfaceRingError(ValueError):
 def _public(ring):
     """JSON-safe view. The vertex mask stays off the report."""
     return {k: ring[k] for k in (
-        "width_mm", "radius_outer_mm", "radius_inner_mm", "z_mm", "n_points",
+        "width_mm", "width_source", "radius_outer_mm", "radius_inner_mm", "z_mm", "n_points",
         "axis_point", "axis_dir", "counted_against", "line")}
 
 
@@ -31,12 +43,14 @@ def detect_backface_ring(vertices, axis_point, axis_dir, width_mm=DEFAULT_BACKFA
     given, must match them. Without normals the axial end slab is used, which
     is less sure and still refuses a part that is not a disc about the axis.
     """
-    try:
-        width = float(width_mm)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"backface ring width must be a positive number of mm, got {width_mm!r}") from exc
-    if not np.isfinite(width) or width <= 0:
-        raise ValueError(f"backface ring width must be a positive number of mm, got {width_mm!r}")
+    width = None
+    if width_mm is not None:
+        try:
+            width = float(width_mm)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"backface ring width must be a positive number of mm, got {width_mm!r}") from exc
+        if not np.isfinite(width) or width <= 0:
+            raise ValueError(f"backface ring width must be a positive number of mm, got {width_mm!r}")
     V = np.asarray(vertices, float)
     if V.ndim != 2 or V.shape[1] != 3 or V.shape[0] < 20:
         raise BackfaceRingError("no axisymmetric backface: the mesh does not have enough vertices")
@@ -75,6 +89,12 @@ def detect_backface_ring(vertices, axis_point, axis_dir, width_mm=DEFAULT_BACKFA
     if int(on_plane.sum()) < 20:
         raise BackfaceRingError("no axisymmetric backface: the end plane is not a face")
     r_outer = float(np.percentile(radius[on_plane], 98))
+    if width is None:
+        width = scaled_ring_width(r_outer)
+        width_source = (f"min({DEFAULT_BACKFACE_RING_MM:g} mm, {RING_RADIUS_FRACTION:g} x outer radius "
+                        f"{r_outer:.1f} mm)")
+    else:
+        width_source = "explicit"
     r_inner = max(0.0, r_outer - width)
     ring = on_plane & (radius >= r_inner - 1e-6) & (radius <= r_outer + 0.5)
     if int(ring.sum()) < 8:
@@ -96,6 +116,7 @@ def detect_backface_ring(vertices, axis_point, axis_dir, width_mm=DEFAULT_BACKFA
     out = {
         "mask": ring,
         "width_mm": width,
+        "width_source": width_source,
         "radius_outer_mm": round(r_outer, 3),
         "radius_inner_mm": round(r_inner, 3),
         "z_mm": round(z_back, 3),
