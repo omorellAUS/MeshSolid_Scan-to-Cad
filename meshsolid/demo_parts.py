@@ -28,6 +28,15 @@ FAMILIES = (
 )
 RESOLUTION = {"low": (1.2, 0.55), "medium": (0.55, 0.35), "high": (0.2, 0.2)}
 
+# What the generator actually built. Feature recall compares a plan against this list.
+EXPECTED_FEATURES = {
+    "thin_walled_housing": (("step", 1), ("pocket", 1), ("boss", 2)),
+    "lever": (("step", 1), ("boss", 2), ("hole", 1)),
+    "bent_sheet_bracket": (("step", 1), ("cross_hole", 1)),
+    "casting_with_drafts": (("draft", 2),),
+}
+PRISMATIC_FAMILIES = tuple(EXPECTED_FEATURES)
+
 
 def _scale(seed, variant):
     if int(variant) == 0:
