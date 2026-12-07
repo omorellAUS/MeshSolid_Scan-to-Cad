@@ -147,8 +147,9 @@ def statistics_rows(stats, pass_tol):
                      f"rms {float(stats['class_rms_mm']):.3f} / p95 {float(stats.get('class_p95_mm') or 0):.3f} mm"])
     if "gate_overridden" in stats:
         rows.append(["gate overridden", "yes" if stats.get("gate_overridden") else "no"])
-    if stats.get("missing_material_pct") is not None:
-        rows.append(["missing material", f"{float(stats['missing_material_pct']):.2f} % of the solid unbacked"])
+    _solid = stats.get("unsupported_solid_pct", stats.get("missing_material_pct"))
+    if _solid is not None:
+        rows.append(["unsupported solid", f"{float(_solid):.2f} % of the solid unbacked"])
     uf = stats.get("user_face_exclusions") or {}
     if uf.get("n_points"):
         rows.append(["user face selection (not in the 5 %)", uf.get("line") or ""])
@@ -353,8 +354,9 @@ def write_pdf(report, out_dir, dv=None, section=None, path=None):
                      f"rms {float(st['class_rms_mm']):.3f} / p95 {float(st.get('class_p95_mm') or 0):.3f} mm"])
     if "gate_overridden" in st:
         rows.append(["gate overridden", "yes" if st.get("gate_overridden") else "no"])
-    if st.get("missing_material_pct") is not None:
-        rows.append(["missing material", f"{float(st['missing_material_pct']):.2f} % of the solid unbacked"])
+    _solid = st.get("unsupported_solid_pct", st.get("missing_material_pct"))
+    if _solid is not None:
+        rows.append(["unsupported solid", f"{float(_solid):.2f} % of the solid unbacked"])
     uf = st.get("user_face_exclusions") or {}
     if uf.get("n_points"):
         rows.append(["user face selection (not in the 5 %)", uf.get("line") or ""])

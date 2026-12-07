@@ -515,7 +515,7 @@ def _run_bodies(input_path, mb, out_step, report_path, pr, preview_png):
     from .support_gate import MISSING_MATERIAL_DOC as _MM_DOC
     rep = {"tool": "meshsolid", "version": __version__, "spec_version": "v3", "input": str(input_path),
            "params": asdict(pr),
-           "status": "failed", "stages": {}, "missing_material_pct": None,
+           "status": "failed", "stages": {}, "unsupported_solid_pct": None, "missing_material_pct": None,
            "missing_material_definition": _MM_DOC, "multi_body": {"bodies": [], "debris": [
                {"faces": int(len(d.faces)), "area": round(float(d.area), 4)} for d in debris]}}
     CURRENT.update(rep=rep, report_path=report_path, t0=t0)
@@ -679,7 +679,8 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     from .support_gate import MISSING_MATERIAL_DOC
     rep = {"tool": "meshsolid", "version": __version__, "spec_version": "v3", "input": str(input_path),
            "params": asdict(pr), "status": "failed", "stages": {},
-           "missing_material_pct": None, "missing_material_definition": MISSING_MATERIAL_DOC}
+           "unsupported_solid_pct": None, "missing_material_pct": None,
+           "missing_material_definition": MISSING_MATERIAL_DOC}
     CURRENT.update(rep=rep, report_path=report_path, t0=t0)
     _stage(rep, "load_repair")
     from .meshio import MeshInputError

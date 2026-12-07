@@ -41,3 +41,13 @@ def test_explicit_accept_rms_is_flagged_and_the_class_limit_is_kept():
                             "result": "FAIL", "verdict": {"target": {}, "engine_limit": {}}}, 0.05)
     labels = [r[0] for r in rows]
     assert "gate overridden" in labels and "class limit (original)" in labels
+
+
+def test_unsupported_solid_pct_keeps_the_old_name_as_an_alias():
+    from meshsolid.support_gate import MISSING_MATERIAL_DOC, attach_missing_material
+    rep = {"deviation": {"solid_to_scan_gate": {"unsupported_pct": 0.4}}}
+    assert attach_missing_material(rep) == 0.4
+    assert rep["unsupported_solid_pct"] == 0.4
+    assert rep["missing_material_pct"] == 0.4
+    assert rep["deviation"]["unsupported_solid_pct"] == 0.4
+    assert "alias" in MISSING_MATERIAL_DOC or "alias" in rep["unsupported_solid_alias"]
