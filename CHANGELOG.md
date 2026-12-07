@@ -1,3 +1,15 @@
+# MeshSolid 2.0.3
+
+Review fixes on 2.0.2, then a faster fuse and an approximate solid, both off unless asked. Not a published release. 2.0.2 commit is `2d41101f` (merge of PR #7).
+
+- Repeat-scan noise uses paired vertex differences along the normal. Point-to-triangle distance was about 25% low when both scans were noisy.
+- Explicit `accept_rms` / `accept_p95` set `gate_overridden` and keep the original class limits on the report, PDF, and PNG.
+- `unsupported_solid_pct` is the unbacked-solid percentage. `missing_material_pct` is the same number for this release.
+- A backface ring with no width is `min(30 mm, 0.25 × outer radius)`. An explicit width is kept.
+- A scan coarser than the 1.2 mm balance-cut link warns that a count of zero can miss cuts.
+
+Known limitations: p95 = 2 × rms assumes a light tail. Engine and Metrology balance-cut counts can differ. The ring default still needs Olly's sign-off. Class limits are still provisional.
+
 # MeshSolid 2.0.2
 
 Provisional fixed gate classes, Metrology fixes, and synthetic test parts. Stage 3 fuse geometry is unchanged. Gate numbers await Olly's repeat-scan sign-off.
