@@ -325,9 +325,11 @@ def standalone_balance_cuts(scan, solid_tm, dv, axis_point, axis_dir, caps=None,
             scan, solid_tm, np.asarray(dv, float),
             np.asarray(axis_point, float), np.asarray(axis_dir, float), n_model=int(n_model))
     except (ValueError, IndexError):
+        from .balance import spacing_warning
         bal = {"count": 0, "by_plane": {"back": {"count": 0, "cuts": []},
                                         "front": {"count": 0, "cuts": []}},
-               "skipped": "no balance-plane pair on this solid"}
+               "skipped": "no balance-plane pair on this solid",
+               "spacing_warning": spacing_warning(scan, 1.2)}
         detect.last_cut_masks = []
         detect.last_cut_records = []
     masks = [np.asarray(m, bool) for m in (getattr(detect, "last_cut_masks", None) or [])]

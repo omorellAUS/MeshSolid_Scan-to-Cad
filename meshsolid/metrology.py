@@ -1124,6 +1124,8 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
                     rec["category"] = "balance_cut"
                 notes.append("Standalone balance-cut detection (meshsolid.exclusions policy, "
                              "no engine metadata): " + ff_decision["balance_cuts"]["line"])
+            if found is not None and (found.get("balance") or {}).get("spacing_warning"):
+                notes.append("WARNING: " + found["balance"]["spacing_warning"])
     user_face_mask = np.zeros(len(dv), bool)
     for k, fpath in enumerate(exclude_faces or []):
         try:

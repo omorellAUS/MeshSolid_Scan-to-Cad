@@ -51,3 +51,39 @@ def test_unsupported_solid_pct_keeps_the_old_name_as_an_alias():
     assert rep["missing_material_pct"] == 0.4
     assert rep["deviation"]["unsupported_solid_pct"] == 0.4
     assert "alias" in MISSING_MATERIAL_DOC or "alias" in rep["unsupported_solid_alias"]
+
+
+def test_backface_ring_default_shrinks_on_a_small_part():
+    import importlib.util
+    from pathlib import Path
+    from meshsolid.balance_ring import detect_backface_ring, scaled_ring_width
+    from meshsolid.metrology import rotation_axis
+    assert scaled_ring_width(20) == 5.0
+    assert scaled_ring_width(200) == 30.0
+    spec = importlib.util.spec_from_file_location(
+        "t202", Path(__file__).with_name("test_v202_demo_and_gates.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mesh = mod._cylinder_with_chamfer()
+    centre, direction = rotation_axis(mesh)
+    ring = detect_backface_ring(mesh.vertices, centre, direction, None, normals=mesh.vertex_normals)
+    assert ring["width_mm"] == pytest.approx(min(30.0, 0.25 * ring["radius_outer_mm"]), abs=0.6)
+    assert ring["width_mm"] < 30
+    assert ring["width_source"].startswith("min(30")
+    explicit = detect_backface_ring(mesh.vertices, centre, direction, 12.0, normals=mesh.vertex_normals)
+    assert explicit["width_mm"] == 12.0 and explicit["width_source"] == "explicit"
+
+
+def test_coarse_scan_warns_that_balance_cuts_may_be_missed():
+    from meshsolid.balance import spacing_warning
+    from meshsolid.exclusions import standalone_balance_cuts
+    from meshsolid.metrology import rotation_axis, signed_distances
+    box = trimesh.creation.box(extents=(40, 30, 20))
+    assert spacing_warning(box, 1.2)
+    assert "coarser" in spacing_warning(box, 1.2)
+    centre, direction = rotation_axis(box)
+    dv, *_ = signed_distances(box, box)
+    found = standalone_balance_cuts(box, box, dv, centre, direction, n_model=2000)
+    assert found["balance"].get("spacing_warning")
+    fine = trimesh.creation.icosphere(subdivisions=4, radius=8.0)
+    assert spacing_warning(fine, 1.2) is None
