@@ -49,6 +49,20 @@ def test_keyway_and_cross_hole_are_kept_on_a_low_res_shaft():
     assert kinds == {"keyway", "cross_hole"}
 
 
+def test_turned_builder_falls_back_on_a_housing(tmp_path):
+    from meshsolid.demo_parts import fast_params
+    from meshsolid.pipeline import run
+    part = generate("thin_walled_housing", noise=0.0, tilt_deg=0.0, resolution="low")
+    params = fast_params()
+    params.builder = "turned"
+    params.time_budget_s = 40
+    stl = tmp_path / "housing.stl"
+    part["mesh"].export(stl)
+    rep, *_ = run(str(stl), str(tmp_path / "housing.step"), str(tmp_path / "housing.report.json"), params)
+    assert "not axisymmetric" in rep["turned_error"]
+    assert any("auto path" in note or "not axisymmetric" in note for note in rep.get("warnings") or [])
+
+
 def test_a_housing_is_not_turned():
     part = generate("thin_walled_housing", noise=0.0, tilt_deg=0.0, resolution="low")
     with pytest.raises(TurnedError, match="not axisymmetric"):

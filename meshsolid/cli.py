@@ -154,8 +154,9 @@ def main(argv=None):
     ap.add_argument("--round-tol", type=float, default=0.03)
     ap.add_argument("--no-split-bodies", action="store_true",
                     help="treat a multi-body STL as one mesh (default: build each connected body, multi-body STEP)")
-    ap.add_argument("--builder", choices=["auto", "extrude", "local", "revolve", "cell", "split_and_keep", "prismatic"], default="auto",
-                    help="prismatic plans sections and extrudes them, then uses auto if the part is not prismatic. "
+    ap.add_argument("--builder", choices=["auto", "extrude", "local", "revolve", "cell", "split_and_keep", "prismatic", "turned"], default="auto",
+                    help="turned revolves the scan's axial section and is opt-in; a non-axisymmetric part falls back to auto. "
+                         "prismatic plans sections and extrudes them, then uses auto if the part is not prismatic. "
                          "split_and_keep counts connected bodies, then uses auto. auto stays the default.")
     ap.add_argument("--rim-slots", choices=["auto", "on", "off"], default="auto",
                     help="flat-floored end-face pockets open to the rim: auto = cut each confident slot on non-impellers; on a recognised impeller auto does not cut (end-face features go through face_features)")
