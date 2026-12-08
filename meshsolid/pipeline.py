@@ -1184,6 +1184,30 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     attempts = []
     b = None
     tb = time.time()
+    if pr.builder == "prismatic":
+        from .prismatic import PrismaticError, build_prismatic, plan_prismatic
+        try:
+            rep["build_plan"] = plan_prismatic(mesh)
+        except ValueError as exc:
+            rep["build_plan"] = {"prismatic": False, "error": str(exc), "features": [], "steps": [], "patterns": []}
+            rep["prismatic_error"] = str(exc)
+        else:
+            if not rep["build_plan"].get("prismatic"):
+                rep["prismatic_error"] = rep["build_plan"].get("error") or "This part is not prismatic."
+            else:
+                try:
+                    b = build_prismatic(mesh, tol)
+                    attempts.append(b.to_json())
+                except PrismaticError as exc:
+                    rep["prismatic_error"] = str(exc)
+                    b = None
+        if not (b is not None and b.ok):
+            message = rep.get("prismatic_error") or "prismatic build failed"
+            rep["prismatic_error"] = message
+            rep.setdefault("warnings", []).append(message + " The existing auto path will be used.")
+            pr = copy.copy(pr)
+            pr.builder = "auto"
+            b = None
     if pr.builder == "split_and_keep":
         pieces = mesh.split(only_watertight=False) if hasattr(mesh, "split") else [mesh]
         rep["split_and_keep"] = {
