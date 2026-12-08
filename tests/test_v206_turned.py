@@ -77,6 +77,41 @@ def test_snap_refuses_a_section_whose_area_would_move():
     assert snapped is False or change <= 0.05
 
 
+def test_two_partial_scans_merge_without_a_doubled_overlap(tmp_path):
+    import trimesh
+    from meshsolid.merge_scans import MergeError, merge_files
+    shaft = _cylinder(10, 0, 40)
+    mesh = shape_to_trimesh(shaft, lin=1.2, ang=0.55)
+    centres = mesh.triangles_center[:, 2]
+    lower = mesh.submesh([np.where(centres < 22)[0]], append=True)
+    upper = mesh.submesh([np.where(centres > 18)[0]], append=True)
+    upper.apply_transform(trimesh.transformations.rotation_matrix(np.radians(18), [0, 1, 0]))
+    upper.apply_transform(trimesh.transformations.translation_matrix([3.0, -1.5, 2.0]))
+    path_a, path_b = tmp_path / "a.stl", tmp_path / "b.stl"
+    lower.export(path_a)
+    upper.export(path_b)
+    report = merge_files(str(path_a), str(path_b), str(tmp_path / "merged.stl"))
+    assert report["registration_rms_mm"] < 0.05
+    assert report["overlap"] > 0.2
+    merged = trimesh.load(tmp_path / "merged.stl", force="mesh")
+    separate = len(lower.faces) + len(upper.faces)
+    assert len(merged.faces) < separate
+    with pytest.raises(MergeError, match="missing scan"):
+        merge_files(str(tmp_path / "nope.stl"), str(path_b), str(tmp_path / "out.stl"))
+
+
+def test_scans_that_do_not_overlap_are_refused(tmp_path):
+    import trimesh
+    from meshsolid.merge_scans import MergeError, merge_files
+    left = shape_to_trimesh(_cylinder(10, 0, 30), lin=1.2, ang=0.55)
+    right = trimesh.creation.cylinder(radius=3, height=6, sections=24)
+    right.apply_translation([0, 0, 90])
+    left.export(tmp_path / "left.stl")
+    right.export(tmp_path / "right.stl")
+    with pytest.raises(MergeError, match="overlap"):
+        merge_files(str(tmp_path / "left.stl"), str(tmp_path / "right.stl"), str(tmp_path / "no.stl"))
+
+
 def test_a_mesh_without_vertices_is_a_clear_error():
     with pytest.raises(TurnedError, match="vertices"):
         section_of(None)

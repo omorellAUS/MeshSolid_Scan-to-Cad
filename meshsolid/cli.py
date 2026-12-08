@@ -118,6 +118,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m meshsolid",
                                  description="Mesh (STL/OBJ) -> analytic B-rep solid (STEP) for prismatic parts")
     ap.add_argument("input")
+    ap.add_argument("--merge", default=None,
+                    help="second scan to register onto the input with Open3D before building. "
+                         "Refuses when the overlap is too low or Open3D is missing.")
     ap.add_argument("-o", "--output", help="STEP output (only written if the solid validates)")
     ap.add_argument("--report", help="JSON report path")
     ap.add_argument("--deviation-ply", help="write colour-mapped deviation PLY")
@@ -197,6 +200,19 @@ def main(argv=None):
         print("FAILURE:", ex)
         return 2
     _install_timeout_report()
+    if a.merge:
+        from pathlib import Path
+        from .merge_scans import MergeError, merge_files
+        merged = str(Path(a.output or a.input).with_name(Path(a.input).stem + "_merged.stl"))
+        try:
+            merge_report = merge_files(a.input, a.merge, merged)
+        except MergeError as exc:
+            print("status: failed")
+            print("FAILURE:", exc)
+            return 1
+        print(f"merge: rms {merge_report['registration_rms_mm']} mm  "
+              f"overlap {100 * merge_report['overlap']:.1f}%")
+        a.input = merged
     meas = {}
     for m in a.measure:
         k, v = m.split("=")
