@@ -150,6 +150,22 @@ def _casting(s):
     return _revolve([(6 * s, 0), (8 * s, 0), (14 * s, H), (4 * s, H)])
 
 
+def _turned_shaft(s):
+    """Shouldered shaft with a keyway and a radial cross hole. Not in the default eight families."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+    shaft = _fuse(_cyl(0, 0, 0, 10 * s, 30 * s), _cyl(0, 0, 30 * s, 7 * s, 15 * s))
+    keyway = BRepPrimAPI_MakeBox(gp_Pnt(-2 * s, 8 * s, 6 * s), gp_Pnt(2 * s, 14 * s, 18 * s)).Shape()
+    hole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, -16 * s, 22 * s), gp_Dir(0, 1, 0)), 2 * s, 32 * s).Shape()
+    return BRepAlgoAPI_Cut(BRepAlgoAPI_Cut(shaft, keyway).Shape(), hole).Shape()
+
+
+def _pinion_blank(s):
+    """Hub and disc, the turned blank of a pinion. Teeth are not part of the revolve."""
+    return _fuse(_cyl(0, 0, 0, 6 * s, 12 * s), _cyl(0, 0, 12 * s, 15 * s, 8 * s))
+
+
 def _bolt(s):
     R = 10 * s / np.sqrt(3)
     pts = [(R * np.cos(np.pi / 6 + i * np.pi / 3), R * np.sin(np.pi / 6 + i * np.pi / 3)) for i in range(6)]
@@ -160,6 +176,7 @@ _BUILDERS = {
     "thin_walled_housing": _housing, "domed_cover": _dome, "lever": _lever,
     "pulley_v_groove": _pulley, "spur_gear": _gear, "bent_sheet_bracket": _bracket,
     "casting_with_drafts": _casting, "hex_bolt": _bolt,
+    "turned_shaft": _turned_shaft, "pinion_blank": _pinion_blank,
 }
 
 

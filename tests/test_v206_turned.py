@@ -112,6 +112,19 @@ def test_scans_that_do_not_overlap_are_refused(tmp_path):
         merge_files(str(tmp_path / "left.stl"), str(tmp_path / "right.stl"), str(tmp_path / "no.stl"))
 
 
+def test_generator_shaft_and_pinion_blank_are_turned_solids():
+    from meshsolid.turned import build_turned
+    shaft = generate("turned_shaft", noise=0.0, tilt_deg=0.0, resolution="low")
+    pinion = generate("pinion_blank", noise=0.0, tilt_deg=0.0, resolution="low")
+    shaft_radii = [row["r_mm"] for row in section_of(shaft["mesh"])["section"]]
+    assert min(abs(value - 10.0) for value in shaft_radii) <= 0.05
+    pinion_radii = [row["r_mm"] for row in section_of(pinion["mesh"])["section"]]
+    for radius in (6.0, 15.0):
+        assert min(abs(value - radius) for value in pinion_radii) <= 0.05
+    for part in (shaft, pinion):
+        solid, info = build_turned(part["mesh"])
+        assert check(solid)
+        assert info["section"]["area_change"] <= 0.05
 def test_a_mesh_without_vertices_is_a_clear_error():
     with pytest.raises(TurnedError, match="vertices"):
         section_of(None)
