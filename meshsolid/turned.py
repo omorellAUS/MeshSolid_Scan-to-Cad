@@ -174,20 +174,39 @@ def _keyway(axial, theta, radius, deficit):
 
 
 def _cross_hole(vertices, origin, direction, axial, radius, outer, theta, keyway):
-    """The hole mouth is a circle on the outer surface, which is what a coarse scan shows."""
+    """The hole mouth is a local circle on the outer surface, which is what a coarse scan shows."""
     rim = np.abs(radius - outer) < 0.45
     if keyway is not None:
         delta = (theta - keyway["angle_rad"] + np.pi) % (2 * np.pi) - np.pi
-        rim = rim & (np.abs(delta) > np.radians(40))
-    if int(rim.sum()) < 12:
+        in_length = np.abs(axial - keyway["z_mm"]) < 0.5 * keyway["length_mm"] + 1.0
+        rim = rim & ~(in_length & (np.abs(delta) < np.radians(40)))
+    # End rings are the whole circumference, not a hole.
+    if len(axial):
+        rim = rim & (axial > float(axial.min()) + 1.0) & (axial < float(axial.max()) - 1.0)
+    indexes = np.where(rim)[0]
+    if len(indexes) < 12:
         return None
-    points = vertices[rim]
+    order = indexes[np.argsort(axial[indexes])]
+    start = 0
+    best = None
+    for index in range(1, len(order) + 1):
+        if index < len(order) and axial[order[index]] - axial[order[index - 1]] <= 3.0:
+            continue
+        cluster = order[start:index]
+        start = index
+        if len(cluster) < 12:
+            continue
+        found = _fit_hole_cluster(vertices[cluster], origin, direction)
+        if found is not None and (best is None or found["radius_mm"] < best["radius_mm"]):
+            best = found
+    return best
+
+
+def _fit_hole_cluster(points, origin, direction):
     centred = points - points.mean(0)
-    values, axes = np.linalg.eigh(np.cov(centred.T))
-    hole_axis = axes[:, 0]
-    if abs(float(hole_axis @ direction)) > 0.4:
-        hole_axis = axes[:, 1]
-    if abs(float(hole_axis @ direction)) > 0.4:
+    _, axes = np.linalg.eigh(np.cov(centred.T))
+    hole_axis = axes[:, 2]
+    if abs(float(hole_axis @ direction)) > 0.5:
         return None
     plane_u = np.cross(hole_axis, direction)
     norm = float(np.linalg.norm(plane_u))
@@ -196,21 +215,13 @@ def _cross_hole(vertices, origin, direction, axial, radius, outer, theta, keyway
     plane_u /= norm
     plane_v = np.cross(hole_axis, plane_u)
     quad = np.c_[(points - origin) @ plane_u, (points - origin) @ plane_v]
-    # Keep the points that are not spread along the whole shaft: a mouth is local.
-    span = float(np.ptp(quad[:, 1]))
-    if span > 30:
-        local = np.abs(quad[:, 1] - np.median(quad[:, 1])) < 6
-        if int(local.sum()) < 8:
-            return None
-        quad = quad[local]
-        points = points[local]
     x, y = quad[:, 0], quad[:, 1]
     matrix = np.c_[2 * x, 2 * y, np.ones(len(quad))]
     coef, *_ = np.linalg.lstsq(matrix, x * x + y * y, rcond=None)
     centre = coef[:2]
     hole_r = float(np.sqrt(max(coef[2] + centre @ centre, 0.0)))
     residual = float(np.abs(np.linalg.norm(quad - centre, axis=1) - hole_r).mean())
-    if not (0.5 <= hole_r <= 8.0) or residual > 0.4 * hole_r:
+    if not (0.5 <= hole_r <= 8.0) or residual > 0.25 * hole_r:
         return None
     centre_3d = origin + centre[0] * plane_u + centre[1] * plane_v
     along = float((centre_3d - origin) @ direction)
@@ -377,8 +388,9 @@ def _radial_samples(vertices, origin, direction):
     theta = np.arctan2(radial @ axis_y, radial @ axis_x)
     order = np.argsort(axial)
     axial, radius, theta = axial[order], radius[order], theta[order]
+    ordered = vertices[order]
     if len(axial) < 30:
-        return 1.0, (axial, radius, theta)
+        return 1.0, (axial, radius, theta, ordered)
     cuts = np.linspace(axial[0], axial[-1], 12)
     spreads = []
     for low, high in zip(cuts[:-1], cuts[1:]):
@@ -390,29 +402,37 @@ def _radial_samples(vertices, origin, direction):
             continue
         spreads.append(float(np.std(band) / outer))
     score = float(np.median(spreads)) if spreads else 1.0
-    return score, (axial, radius, theta)
+    return score, (axial, radius, theta, ordered)
 
 
 def _profile_from_caps(samples):
     """Corners of the half-section. Only full-circle rings become stations, so a keyway is not the profile."""
-    axial, radius, theta = samples
-    z_key = np.round(axial, 2)
+    axial, radius, theta, points = samples
     stations = []
-    for value in sorted(set(z_key.tolist())):
-        pick = np.abs(z_key - value) < 0.011
+    # A ring is one cluster. Rounding each vertex to 0.01 mm splits a slightly tilted
+    # end ring into bins of one or two points, so the real circle never becomes a station.
+    group_start = 0
+    for index in range(1, len(axial) + 1):
+        if index < len(axial) and axial[index] - axial[index - 1] <= 0.8:
+            continue
+        pick = slice(group_start, index)
+        group_start = index
         band = radius[pick]
         if len(band) < 8 or float(band.max()) < 0.5:
             continue
         bins = np.floor((theta[pick] + np.pi) / (2 * np.pi) * 12).astype(int) % 12
         if len(set(bins.tolist())) < 8:
             continue
-        stations.append((float(value), float(band.max())))
+        # Circle fit in the ring's own plane. Distance-to-axis max() reads high when the
+        # axis is tilted: the far side of the 7 mm journal was reported as 7.54 mm.
+        stations.append((float(np.median(axial[pick])), _outer_circle_radius(points[pick])))
     if len(stations) < 2:
         return _outer_profile(samples)
     points_z, points_r = [], []
     for (z0, r0), (z1, r1) in zip(stations, stations[1:]):
-        between = radius[(axial > z0 + 0.02) & (axial < z1 - 0.02)]
-        side = float(between.max()) if len(between) else float(min(r0, r1))
+        # A step takes the smaller of the two rings. Vertices between them are keyways,
+        # holes and the shoulder face; they must not set the journal diameter.
+        side = float(min(r0, r1))
         points_z.extend((z0, z1))
         points_r.extend((side, side))
         groove = _groove(axial, radius, z0, z1, side)
@@ -421,6 +441,26 @@ def _profile_from_caps(samples):
             points_r.extend(groove[1])
     order = np.argsort(points_z, kind="mergesort")
     return np.asarray(points_z)[order], np.asarray(points_r)[order]
+
+
+def _outer_circle_radius(points):
+    """Radius of the outer circle in a station. An annular shoulder uses its outer ring."""
+    pts = np.asarray(points, float)
+    centre = pts.mean(0)
+    _, axes = np.linalg.eigh(np.cov(pts - centre, rowvar=False))
+    plane_u, plane_v = axes[:, 2], axes[:, 1]
+    quad = np.c_[(pts - centre) @ plane_u, (pts - centre) @ plane_v]
+    radial = np.linalg.norm(quad, axis=1)
+    # An annular shoulder (r from 7 to 10) is not one circle. Keep its outer ring.
+    if float(radial.max() - np.percentile(radial, 10)) > 0.5:
+        quad = quad[radial >= np.percentile(radial, 80)]
+        if len(quad) < 4:
+            return float(radial.max())
+    x, y = quad[:, 0], quad[:, 1]
+    matrix = np.c_[2 * x, 2 * y, np.ones(len(quad))]
+    coef, *_ = np.linalg.lstsq(matrix, x * x + y * y, rcond=None)
+    circle = coef[:2]
+    return float(np.sqrt(max(coef[2] + circle @ circle, 0.0)))
 
 
 def _groove(axial, radius, z0, z1, side, theta=None):

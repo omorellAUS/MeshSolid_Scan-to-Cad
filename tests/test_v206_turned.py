@@ -112,6 +112,23 @@ def test_scans_that_do_not_overlap_are_refused(tmp_path):
         merge_files(str(tmp_path / "left.stl"), str(tmp_path / "right.stl"), str(tmp_path / "no.stl"))
 
 
+def test_shouldered_shaft_diameters_and_lengths_are_within_0_05_mm():
+    """The 7 mm journal must not pick up the 10 mm shoulder."""
+    part = generate("turned_shaft", noise=0.0, tilt_deg=0.0, resolution="low")
+    rows = section_of(part["mesh"])["section"]
+    runs = []
+    for row in rows:
+        if runs and abs(row["r_mm"] - runs[-1]["r"]) <= 0.05:
+            runs[-1]["z1"] = row["z_mm"]
+        else:
+            runs.append({"r": row["r_mm"], "z0": row["z_mm"], "z1": row["z_mm"]})
+    expected = ((10.0, 30.0), (7.0, 15.0))
+    assert len(runs) == len(expected)
+    for run, (radius, length) in zip(runs, expected):
+        assert abs(run["r"] - radius) <= 0.05
+        assert abs((run["z1"] - run["z0"]) - length) <= 0.05
+
+
 def test_generator_shaft_and_pinion_blank_are_turned_solids():
     from meshsolid.turned import build_turned
     shaft = generate("turned_shaft", noise=0.0, tilt_deg=0.0, resolution="low")
