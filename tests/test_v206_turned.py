@@ -29,6 +29,26 @@ def test_stepped_shaft_section_matches_diameters_and_revolves():
     assert check(revolve_section(section))
 
 
+def test_keyway_and_cross_hole_are_kept_on_a_low_res_shaft():
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from meshsolid.turned import build_turned
+    shaft = _cylinder(10, 0, 40)
+    keyway = BRepPrimAPI_MakeBox(gp_Pnt(-2, 8, 8), gp_Pnt(2, 14, 20)).Shape()
+    hole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, -15, 28), gp_Dir(0, 1, 0)), 2, 30).Shape()
+    shape = BRepAlgoAPI_Cut(BRepAlgoAPI_Cut(shaft, keyway).Shape(), hole).Shape()
+    mesh = shape_to_trimesh(shape, lin=1.2, ang=0.55)
+    section = section_of(mesh)
+    radii = [row["r_mm"] for row in section["section"]]
+    heights = [row["z_mm"] for row in section["section"]]
+    assert abs(float(np.median(radii)) - 10.0) <= 0.05
+    assert max(heights) - min(heights) == pytest.approx(40.0, abs=0.05)
+    built, info = build_turned(mesh)
+    assert check(built)
+    kinds = {feature["kind"] for feature in info["features_kept"]}
+    assert kinds == {"keyway", "cross_hole"}
+
+
 def test_a_housing_is_not_turned():
     part = generate("thin_walled_housing", noise=0.0, tilt_deg=0.0, resolution="low")
     with pytest.raises(TurnedError, match="not axisymmetric"):
