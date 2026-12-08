@@ -37,7 +37,7 @@ def section_of(mesh):
     refined_score, refined_samples = _radial_samples(vertices, refined_origin, refined_direction)
     if refined_score <= score:
         origin, direction, score, samples = refined_origin, refined_direction, refined_score, refined_samples
-    if score > 0.06:
+    if score > 0.07:
         raise TurnedError(
             "This part is not axisymmetric: the section radius varies around the axis. "
             "The existing auto path will be used.")
