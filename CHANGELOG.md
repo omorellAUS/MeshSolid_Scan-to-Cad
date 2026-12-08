@@ -1,3 +1,13 @@
+# MeshSolid 2.0.6
+
+Turned parts and scan merging. Opt-in. Not a release. `auto` does not switch to turned.
+
+- `--builder turned` takes the scan's own axial half-section, snaps lines and arcs, and revolves it. A snap that moves the section area by more than 5% is refused. A part that is not axisymmetric records `turned_error` and continues on `auto`.
+- A keyway, a radial cross hole, and flats are cut only when the cut lowers deviation. `--fillets ladder` still runs on that solid.
+- `python -m meshsolid merge A.stl B.stl -o merged.stl` and `--merge` register with Open3D (FPFH, RANSAC, then point-to-plane ICP) and drop overlap triangles. The inputs are not decimated. Low overlap or a missing file is a clear refusal. Open3D is optional.
+
+Known limitations: not verified on Olly's pinion scans. `auto` does not select turned. The 7 mm journal on the low-resolution shouldered shaft reads about 7.5 mm because the shoulder ring is coarse; a plain step without a keyway stays within 0.05 mm. Flats are detected only as a wide patch and are not in the passing demo. One keyway and one cross hole. Open3D must be installed to merge. Gate class constants are still provisional.
+
 # MeshSolid 2.0.5
 
 Fillets that do not fail. Opt-in. Not a release. `--fillets` defaults to `off`.
