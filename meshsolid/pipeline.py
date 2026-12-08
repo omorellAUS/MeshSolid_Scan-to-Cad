@@ -71,6 +71,7 @@ class Params:
     backface_ring: bool = False  # on with no width: scale to min(30 mm, 0.25 * outer radius)
     fuse_bench: bool = False         # opt-in OpenCASCADE parallel/glue timings; off leaves the default solid
     fuse_fast: bool = False          # off: classic fuse. on: try one parallel glue fuse, then classic
+    fillets: str = "off"             # off | ladder. off leaves every edge sharp
     # Per-stage caps (seconds). With a run budget the cap is shortened to the time still left.
     stage_limits: dict = field(default_factory=lambda: {
         "load_repair": 120.0,
@@ -1197,6 +1198,18 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             else:
                 try:
                     b = build_prismatic(mesh, tol)
+                    if getattr(pr, "fillets", "off") == "ladder" and getattr(b, "shape", None) is not None:
+                        from .fillet_ladder import apply_ladder
+                        try:
+                            filleted, fillet_report = apply_ladder(b.shape, mesh, "ladder")
+                            if filleted is not None:
+                                b.shape = filleted
+                            rep["fillets"] = fillet_report
+                        except Exception as exc:  # noqa: BLE001
+                            rep["fillets"] = {"error": f"{type(exc).__name__}: {exc}", "chains": [],
+                                              "totals": {"chains": 0, "applied": 0, "reduced": 0, "skipped": 0, "timed_out": 0}}
+                            rep.setdefault("warnings", []).append(
+                                f"fillet ladder failed ({rep['fillets']['error']}). The unfilleted solid was kept.")
                     attempts.append(b.to_json())
                 except PrismaticError as exc:
                     rep["prismatic_error"] = str(exc)

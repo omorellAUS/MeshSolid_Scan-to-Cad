@@ -141,6 +141,10 @@ def main(argv=None):
                          "Fails with a clear message when the part has no axisymmetric back face.")
     ap.add_argument("--backface-ring-mm", type=float, default=None,
                     help="width of that ring in mm, measured inward from the outer edge (implies --backface-ring)")
+    ap.add_argument("--fillets", choices=["off", "ladder"], default="off",
+                    help="off (default) leaves edges sharp. ladder fillets concave internal junctions and "
+                         "steps the radius down when the full radius will not build. Leading-edge tips and "
+                         "balance cuts are skipped.")
     ap.add_argument("--fuse-fast", action="store_true",
                     help="try one parallel glue fuse for the impeller, then the classic fuse if that is not one valid solid. Off by default.")
     ap.add_argument("--fuse-bench", action="store_true",
@@ -203,7 +207,7 @@ def main(argv=None):
                impeller=a.impeller, normalise=a.normalise, screws=a.screws, bearing_build=a.bearing_build, notes=tuple(a.note),
                time_budget_s=a.time_budget, accuracy=a.accuracy, mesh_source=a.mesh_source, parts_csv=a.parts,
                balance_depth_cap_mm=a.balance_depth_cap, balance_area_cap_mm2=a.balance_area_cap,
-               fuse_bench=a.fuse_bench, fuse_fast=a.fuse_fast)
+               fuse_bench=a.fuse_bench, fuse_fast=a.fuse_fast, fillets=a.fillets)
     rep, *_ = run(a.input, a.output, a.report, p, a.deviation_ply, a.preview, meas or None)
     if rep.get("input_error"):
         print("status: failed")
