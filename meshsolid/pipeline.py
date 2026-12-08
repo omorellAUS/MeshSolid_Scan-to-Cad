@@ -94,6 +94,21 @@ class Params:
     rim_slots: str = "auto"      # flat-floored end-face pockets open to the rim: auto = cut each confident slot on non-impellers (not on a recognised impeller: face_features classifies them) | on | off
 
 
+class _TurnedResult:
+    """Builder result for a turned solid. ``shape`` stays off the JSON report."""
+
+    def __init__(self, shape, info):
+        self.ok = True
+        self.method = "turned"
+        self.shape = shape
+        self.reason = ""
+        self.info = info
+
+    def to_json(self):
+        return {"ok": True, "method": "turned", "features_kept": self.info.get("features_kept"),
+                "features_dropped": self.info.get("features_dropped"), "section": self.info.get("section")}
+
+
 def _prim_dims(p: F.Primitive):
     q = p.params
     if p.kind == "plane":
@@ -1185,6 +1200,22 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     attempts = []
     b = None
     tb = time.time()
+    if pr.builder == "turned":
+        from .turned import TurnedError, build_turned
+        try:
+            shape, info = build_turned(mesh, fillets=getattr(pr, "fillets", "off"))
+            b = _TurnedResult(shape, info)
+            attempts.append(b.to_json())
+            if info.get("fillets"):
+                rep["fillets"] = info["fillets"]
+        except TurnedError as exc:
+            rep["turned_error"] = str(exc)
+            rep.setdefault("warnings", []).append(str(exc))
+            b = None
+        if not (b is not None and b.ok):
+            pr = copy.copy(pr)
+            pr.builder = "auto"
+            b = None
     if pr.builder == "prismatic":
         from .prismatic import PrismaticError, build_prismatic, plan_prismatic
         try:

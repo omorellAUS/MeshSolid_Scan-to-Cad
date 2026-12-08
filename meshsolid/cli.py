@@ -118,6 +118,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m meshsolid",
                                  description="Mesh (STL/OBJ) -> analytic B-rep solid (STEP) for prismatic parts")
     ap.add_argument("input")
+    ap.add_argument("--merge", default=None,
+                    help="second scan to register onto the input with Open3D before building. "
+                         "Refuses when the overlap is too low or Open3D is missing.")
     ap.add_argument("-o", "--output", help="STEP output (only written if the solid validates)")
     ap.add_argument("--report", help="JSON report path")
     ap.add_argument("--deviation-ply", help="write colour-mapped deviation PLY")
@@ -154,8 +157,9 @@ def main(argv=None):
     ap.add_argument("--round-tol", type=float, default=0.03)
     ap.add_argument("--no-split-bodies", action="store_true",
                     help="treat a multi-body STL as one mesh (default: build each connected body, multi-body STEP)")
-    ap.add_argument("--builder", choices=["auto", "extrude", "local", "revolve", "cell", "split_and_keep", "prismatic"], default="auto",
-                    help="prismatic plans sections and extrudes them, then uses auto if the part is not prismatic. "
+    ap.add_argument("--builder", choices=["auto", "extrude", "local", "revolve", "cell", "split_and_keep", "prismatic", "turned"], default="auto",
+                    help="turned revolves the scan's axial section and is opt-in; a non-axisymmetric part falls back to auto. "
+                         "prismatic plans sections and extrudes them, then uses auto if the part is not prismatic. "
                          "split_and_keep counts connected bodies, then uses auto. auto stays the default.")
     ap.add_argument("--rim-slots", choices=["auto", "on", "off"], default="auto",
                     help="flat-floored end-face pockets open to the rim: auto = cut each confident slot on non-impellers; on a recognised impeller auto does not cut (end-face features go through face_features)")
@@ -196,6 +200,19 @@ def main(argv=None):
         print("FAILURE:", ex)
         return 2
     _install_timeout_report()
+    if a.merge:
+        from pathlib import Path
+        from .merge_scans import MergeError, merge_files
+        merged = str(Path(a.output or a.input).with_name(Path(a.input).stem + "_merged.stl"))
+        try:
+            merge_report = merge_files(a.input, a.merge, merged)
+        except MergeError as exc:
+            print("status: failed")
+            print("FAILURE:", exc)
+            return 1
+        print(f"merge: rms {merge_report['registration_rms_mm']} mm  "
+              f"overlap {100 * merge_report['overlap']:.1f}%")
+        a.input = merged
     meas = {}
     for m in a.measure:
         k, v = m.split("=")
