@@ -23,3 +23,8 @@ runs/
 .venv/
 .vscode/
 .idea/
+
+# roadmap 2026-12-09: reports, results and regression archive
+*.report.json
+results/
+meshsolid_regression/
