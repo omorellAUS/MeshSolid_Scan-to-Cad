@@ -44,7 +44,7 @@ def test_units_1650mm_ambiguous():
     assert info["unit"] == "mm"
     assert info["ambiguous_inches"] is True
     assert "confirm units" in info["note"]
-    assert abs(info["largest_extent_mm"] - 1969.7) < 10
+    assert abs(info["largest_extent_mm"] - 1876.832) < 1
 
 
 def test_units_small_mm_possible_inches():

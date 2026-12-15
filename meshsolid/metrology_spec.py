@@ -134,11 +134,33 @@ def metrics(dv, excluded, beyond_cap, tol=None):
     return out
 
 
-def verdict(m, legacy_within_pct=None, accept_pct=95.0, spec=None):
+# Class rms limits used by the verdict only. The 0.03 mm scan_noise target in SPEC["pass"]["target"]
+# stays the noise target; it is not the verdict check.
+CLASS_RMS_MM = {
+    "machined": 0.020,
+    "printed": 0.050,
+    "organic": 0.100,
+    "rough_scan": 0.250,
+}
+
+
+def class_rms_limit(accuracy):
+    """Rms limit (mm) for the named accuracy class. Unknown or missing class uses machined."""
+    if accuracy is None or accuracy == "":
+        return CLASS_RMS_MM["machined"]
+    key = str(accuracy).strip().lower()
+    aliases = {"print": "printed", "fdm": "printed", "sla": "printed", "rough": "rough_scan",
+               "handheld": "rough_scan", "impeller": "organic", "freeform": "organic"}
+    key = aliases.get(key, key)
+    return CLASS_RMS_MM.get(key, CLASS_RMS_MM["machined"])
+
+
+def verdict(m, legacy_within_pct=None, accept_pct=95.0, spec=None, accuracy=None):
     """Honest verdict from spec-v1/v2 metrics `m` (see metrics), next to the 1.0.1 engine-limit result.
 
-    target:       PASS only when rms_uncapped <= 0.03 mm AND pass_pct_v1 >= 90 % (beyond-cap points count as
-                  failures) AND pct_excluded <= 5 %.
+    target:       PASS only when rms is within the class rms limit AND pass_pct_v1 >= 90 % (beyond-cap
+                  points count as failures) AND pct_excluded <= 5 %. The class limit replaces the old
+                  rms_uncapped <= 0.03 mm check. 0.03 mm remains the scan_noise target in SPEC.
     engine_limit: the old rule, >= accept_pct % of the inspected vertices within the band with beyond-cap points
                   dropped (legacy_within_pct). A PASS is REFUSED when more than 5 % of the scan was excluded.
     Every PASS label carries the exclusion %, so a PASS that rests on excluded data is visible."""
@@ -148,9 +170,12 @@ def verdict(m, legacy_within_pct=None, accept_pct=95.0, spec=None):
     ex = float(m.get("pct_excluded") or 0.0)
     rms = m.get("rms_uncapped")
     pv1 = m.get("pass_pct_v1")
+    rms_limit = class_rms_limit(accuracy)
+    cls = accuracy or "machined"
     checks = [
-        {"name": "rms_uncapped", "value": rms, "limit": t["rms_mm"], "op": "<=",
-         "ok": rms is not None and rms <= t["rms_mm"], "text": f"rms (uncapped) <= {t['rms_mm']:g} mm"},
+        {"name": "class_rms", "value": rms, "limit": rms_limit, "op": "<=",
+         "ok": rms is not None and rms <= rms_limit,
+         "text": f"rms <= {rms_limit:g} mm ({cls} class)"},
         {"name": "pass_pct_v1", "value": pv1, "limit": t["pass_pct_v1"], "op": ">=",
          "ok": pv1 is not None and pv1 >= t["pass_pct_v1"],
          "text": f">= {t['pass_pct_v1']:g} % within ±{tol:g} mm (beyond-cap points count as failures)"},
@@ -160,8 +185,9 @@ def verdict(m, legacy_within_pct=None, accept_pct=95.0, spec=None):
     ok = all(c["ok"] for c in checks)
     failed = [c["name"] for c in checks if not c["ok"]]
     tgt = {"result": "PASS" if ok else "FAIL", "pct_excluded": round(ex, 3), "checks": checks, "failed": failed,
-           "rule": f"rms <= {t['rms_mm']:g} mm, >= {t['pass_pct_v1']:g} % within ±{tol:g} mm with beyond-cap points "
-                   f"as failures, <= {t['max_pct_excluded']:g} % excluded",
+           "rule": f"rms <= {rms_limit:g} mm ({cls} class), >= {t['pass_pct_v1']:g} % within ±{tol:g} mm with "
+                   f"beyond-cap points as failures, <= {t['max_pct_excluded']:g} % excluded",
+           "accuracy_class": cls, "class_rms_mm": rms_limit,
            "spec_version": spec["spec_version"]}
     tgt["label"] = f"{tgt['result']} · {ex:.1f} % excluded"
     out = {"target": tgt}
@@ -179,7 +205,7 @@ def verdict(m, legacy_within_pct=None, accept_pct=95.0, spec=None):
     return out
 
 
-def engine_verdict(dv, excluded_vertices, accepted, gate_basis="", spec=None):
+def engine_verdict(dv, excluded_vertices, accepted, gate_basis="", spec=None, accuracy=None):
     """Conversion report: the honest target verdict on the scan-vertex -> solid deviations next to the engine's
     own acceptance gate (engine-limit result). excluded_vertices: vertices the gate left out (threads, scan-only
     stubs, balance cuts, ...): they are named exclusions, so their % is shown and a PASS above 5 % is refused."""
@@ -188,7 +214,7 @@ def engine_verdict(dv, excluded_vertices, accepted, gate_basis="", spec=None):
     ex = np.zeros(len(dv), bool) if excluded_vertices is None else np.asarray(excluded_vertices, bool)
     cap = (~ex) & (np.abs(dv) > spec["outlier_cap"]["cap_mm"])
     m = metrics(dv, ex, cap)
-    out = verdict(m, spec=spec)
+    out = verdict(m, spec=spec, accuracy=accuracy)
     exp = m["pct_excluded"]
     lim = spec["pass"]["target"]["max_pct_excluded"]
     refused = bool(accepted) and exp > lim

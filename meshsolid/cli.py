@@ -2,7 +2,9 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
+from .exitcodes import exit_code
 from .pipeline import Params, run
 
 
@@ -201,6 +203,8 @@ def main(argv=None):
                     help="envelope: for a recognised catalogue bearing also write <out>.envelope.step (plain d x D x B ring)")
     ap.add_argument("--screws", choices=["auto", "off"], default="auto",
                     help="helical screw rotor recognition (exact helical sweep of the fitted transverse profile)")
+    ap.add_argument("--fillets", choices=["off", "ladder", "auto"], default="off",
+                    help="impeller post-build fillet ladder (off skips chain detection)")
     ap.add_argument("--impeller", choices=["auto", "off", "on"], default="auto",
                     help="N-fold bladed rotor path (hub revolve + passage floor + one patterned B-spline blade); "
                          "on = the part IS an impeller: fail with the recogniser's reason instead of falling through "
@@ -209,7 +213,13 @@ def main(argv=None):
                     help="pre-recognition normalise stage: 'report' stores the scan->normalised 4x4 only; 'apply' builds "
                          "axis-up / nose-up in mm and maps the STEP + deviation map back to the scan frame")
     ap.add_argument("--time-budget", type=float, default=float(os.environ.get("MESHSOLID_TIME_BUDGET", 0) or 0),
-                    help="wall-clock budget in s (0 = none); past it the report says timeout + stage (watchdog)")
+                    help="wall-clock budget in s (0 = the run cap). Cannot exceed --run-cap")
+    ap.add_argument("--run-cap", type=float, default=5400.0,
+                    help="absolute run cap in seconds (default 5400, and never above 5400). Hitting it is exit 6, end_reason time_cap, no solid")
+    ap.add_argument("--allow-approx", action="store_true",
+                    help="if the build fails, write a convex hull as <name>_APPROX.step with end_reason approx_hull and the LOW ACCURACY label. It never passes")
+    ap.add_argument("--merge", default=None, metavar="B",
+                    help="merge scan B into the input mesh before the build")
     ap.add_argument("--note", action="append", default=[], help="note copied into the report (repeatable)")
     ap.add_argument("--max-tools", type=int, default=80, help="max surfaces for cell decomposition")
     ap.add_argument("--no-round", action="store_true")
@@ -228,11 +238,36 @@ def main(argv=None):
     for m in a.measure:
         k, v = m.split("=")
         meas[k] = float(v)
+    src = a.input
+    merged = None
+    if a.merge:
+        from .merge_scans import merge_to_temp
+        try:
+            merged = merge_to_temp(a.input, a.merge)
+        except Exception as ex:  # noqa: BLE001
+            print("status: failed")
+            print("FAILURE:", ex)
+            return 2
+        src = merged
     p = Params(tol=a.tol, sharp_deg=a.sharp_deg, round_tol=a.round_tol, do_round=not a.no_round, max_tools=a.max_tools, builder=a.builder, split_bodies=not a.no_split_bodies,
                balance_cuts=a.balance_cuts, rim_slots=a.rim_slots, gears=a.gears, gear_build=a.gear_build,
                impeller=a.impeller, normalise=a.normalise, screws=a.screws, bearing_build=a.bearing_build, notes=tuple(a.note),
-               time_budget_s=a.time_budget, accuracy=a.accuracy)
-    rep, *_ = run(a.input, a.output, a.report, p, a.deviation_ply, a.preview, meas or None)
+               time_budget_s=a.time_budget, accuracy=a.accuracy, fillets=a.fillets,
+               run_cap_s=a.run_cap, allow_approx=a.allow_approx)
+    try:
+        rep, *_ = run(src, a.output, a.report, p, a.deviation_ply, a.preview, meas or None)
+    except Exception as ex:  # noqa: BLE001
+        print("status: failed")
+        print("FAILURE:", ex)
+        return 5
+    finally:
+        if merged:
+            try:
+                os.remove(merged)
+            except OSError:
+                pass
+    if a.merge:
+        rep["merged_from"] = [str(a.input), str(a.merge)]
     if rep.get("input_error"):
         print("status: failed")
         print("FAILURE:", rep["failure"])
@@ -276,7 +311,7 @@ def main(argv=None):
         _write_scoreboard_row(rep, a.input, a.output)
     except Exception as ex:  # noqa: BLE001
         print(f"scoreboard write warning: {ex}", file=sys.stderr, flush=True)
-    return 0 if rep["status"] == "ok" else 2
+    return exit_code(rep)
 
 
 if __name__ == "__main__":
