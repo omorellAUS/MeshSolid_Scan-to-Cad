@@ -1192,7 +1192,15 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
         _spec = SPECS["v2" if align_method == "v2" else "v1"]
         _cap_v = beyond_cap if cap is not None else (~face_zone_excluded & (np.abs(dv) > _spec["outlier_cap"]["cap_mm"]))
         sm = _metrics(dv, face_zone_excluded, _cap_v, tol=pass_tol)
-        vd = _verdict(sm, st["within_pass_pct"], accept_pct, spec=_spec)
+        _acc = None
+        if conv0:
+            try:
+                _acc_rep = json.loads(Path(conv0).read_text())
+                _acc_raw = _acc_rep.get("accuracy")
+                _acc = _acc_raw.get("class") if isinstance(_acc_raw, dict) else _acc_raw
+            except (OSError, ValueError, AttributeError):
+                _acc = None
+        vd = _verdict(sm, st["within_pass_pct"], accept_pct, spec=_spec, accuracy=_acc)
         st["spec_metrics"] = sm
         try:
             from .support_gate import solid_to_scan, merge_into_verdict

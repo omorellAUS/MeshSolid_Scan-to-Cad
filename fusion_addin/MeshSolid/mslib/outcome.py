@@ -48,7 +48,10 @@ def verdict_line(rep):
     m = vd.get("metrics") or {}
     why = ""
     if t.get("result") != "PASS":
-        names = {"rms_uncapped": f"rms {_f(m.get('rms_uncapped'))} > 0.03 mm",
+        checks = {c.get("name"): c for c in (t.get("checks") or [])}
+        rms_lim = (checks.get("class_rms") or checks.get("rms_uncapped") or {}).get("limit", 0.03)
+        names = {"class_rms": f"rms {_f(m.get('rms_uncapped'))} > {_f(rms_lim)} mm",
+                 "rms_uncapped": f"rms {_f(m.get('rms_uncapped'))} > {_f(rms_lim)} mm",
                  "pass_pct_v1": f"{_f(m.get('pass_pct_v1'), 1)} % within ±0.05 mm < 90 %",
                  "pct_excluded": f"{_f(m.get('pct_excluded'), 1)} % excluded > 5 %"}
         why = " (" + "; ".join(names.get(k, k) for k in t.get("failed") or []) + ")"
@@ -81,6 +84,23 @@ def explain(rc, rep, log_path, timeout_s=None, step_path=None):
     if vl:
         dl = (dl + "\n" + vl) if dl else vl
     step = rep.get("step") or step_path
+    if rep.get("end_reason") == "approx_hull" or rep.get("label") == "LOW ACCURACY":
+        return dict(kind="approx_hull", title="LOW ACCURACY", importable=False, step=None,
+                    message=(f"{failure or 'Convex hull written.'} The file is named _APPROX and it does not pass."
+                             + (f"\n{dl}" if dl else "")),
+                    hint="Rebuild without --allow-approx once the builder can place the part.")
+    if rep.get("end_reason") == "time_cap" or rc == 6 or (status == "timeout" and rep.get("end_reason") != "cancelled"):
+        return dict(kind="run_cap", title="Run cap", importable=False, step=None,
+                    message=f"{failure or 'The run hit its time cap.'} Nothing was imported.{tail_txt}",
+                    hint="The run cap is 90 minutes. A shorter --time-budget still applies; it cannot be raised above 90 minutes.")
+    if rep.get("end_reason") in ("builder_failed", "stage_limit") or rc == 4:
+        bf = rep.get("builder_failure") or rep.get("stage_limit") or {}
+        where = ""
+        if isinstance(bf, dict) and (bf.get("stage") or bf.get("builder")):
+            where = f" Stage {bf.get('stage') or '?'}, builder {bf.get('builder') or bf.get('stage') or '?'}."
+        return dict(kind="builder_failed", title="Builder failed", importable=False, step=None,
+                    message=f"{failure or 'The builder failed.'}{where}\nNothing was imported.{tail_txt}",
+                    hint="The report names the stage, the builder and the features it could not place.")
     if status == "ok" and step and os.path.exists(step):
         return dict(kind="ok", title="Solid ready", importable=True, step=step,
                     message=("The engine built one valid solid within its own deviation limits (engine-limit result); "

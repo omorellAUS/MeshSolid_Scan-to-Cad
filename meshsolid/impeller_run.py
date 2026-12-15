@@ -8,8 +8,19 @@ from pathlib import Path
 import numpy as np
 
 
+def _raise_if_over_cap(step):
+    """Stop between post-build steps when the run cap is already spent. A step still inside OCC is the watchdog's job."""
+    from .errors import RunCapExceeded
+    from .pipeline import CURRENT
+    cap = CURRENT.get("run_cap_s")
+    t0 = CURRENT.get("t0")
+    if CURRENT.get("enforce_cap") and cap and t0 and (time.time() - t0) > float(cap):
+        raise RunCapExceeded(step, time.time() - t0, float(cap))
+
+
 def log_step(imp, name, fn):
     """Time one post-build step. Prints `[impeller] <name> (<s>s)` and stores seconds under post_build."""
+    _raise_if_over_cap(name)
     t = time.perf_counter()
     try:
         return fn()
@@ -18,6 +29,7 @@ def log_step(imp, name, fn):
         print(f"[impeller] {name} ({sec:.3f}s)", flush=True)
         slot = imp.setdefault("post_build", {}).setdefault(name, {})
         slot["seconds"] = sec
+        _raise_if_over_cap(name)
 
 
 def _fillet_ladder(mesh, shape, rep, imp, pr):
@@ -53,17 +65,22 @@ def _fillet_ladder(mesh, shape, rep, imp, pr):
 
 
 def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, deviation_ply=None,
-                 preview_png=None, input_path="", measurements=None, notes=None, N=None, probe_info=None):
+                 preview_png=None, input_path="", measurements=None, notes=None, N=None, probe_info=None,
+                 scan_mesh=None):
     from . import impeller as I
     from .deviation import deviation
     from .occ_util import write_step
     from .balance import detect_on_build, scan_only, end_faces
+    # `mesh` may be the recognition copy. Deviation, volume and the unsupported check use the full scan.
+    build_mesh = mesh
+    if scan_mesh is not None:
+        mesh = scan_mesh
     t0 = time.time()
     imp = rep["impeller"] = {"detected": True, "blades": N, "probe": probe_info}
-    spec = I.analyse(mesh, log=lambda *a: None)
+    spec = I.analyse(build_mesh, log=lambda *a: None)
     spec._pts = None
     imp["analysis"] = spec.info
-    bore = (measurements or {}).get("bore_d") or I.scan_bore(spec, mesh)
+    bore = (measurements or {}).get("bore_d") or I.scan_bore(spec, build_mesh)
     if bore is None:
         # no bore surfaces in the scan (blind hub, or the bore covered by a fixture): build the hub solid to
         # the axis, as scanned, and say so; a design bore can still be given with --measure bore_d=<mm>
@@ -124,7 +141,7 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
             rep["face_features"] = {"error": f"{type(ex).__name__}: {ex}"}
 
     log_step(imp, "face_features", _face_features)
-    shape = _fillet_ladder(mesh, shape, rep, imp, pr)
+    shape = _fillet_ladder(build_mesh, shape, rep, imp, pr)
 
     def _rim_slots():
         nonlocal shape
@@ -216,7 +233,7 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
         if ex2.get("over_5pct_total") or ex2.get("over_5pct"):
             rep.setdefault("warnings", []).append(ex2.get("over_5pct_flag") or "excluded over 5 % of the scan")
         rep["verdict"] = engine_verdict(dv, _ev, accepted, "engine acceptance gate: " + rep["deviation"]["acceptance"]["basis"]
-                                        + f" ({gate_basis})")
+                                        + f" ({gate_basis})", accuracy=getattr(pr, "accuracy", None))
     except Exception as _e:  # noqa: BLE001
         rep["verdict"] = {"error": f"{type(_e).__name__}: {_e}"}
     def _volume():

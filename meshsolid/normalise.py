@@ -137,25 +137,35 @@ def apply(mesh, mode="report"):
 
 
 def decimate_for_recognition(mesh, target=300_000):
-    """1.0.3: reduce a mesh to about `target` triangles for recognition using quadric edge collapse
-    (pymeshlab).  Returns a new Trimesh with at most `target` faces, preserving topology and normals
-    as far as the decimator allows.  Raises RuntimeError if pymeshlab is unavailable or decimation
-    fails; the caller falls back to the undecimated mesh."""
-    import pymeshlab
-    ms = pymeshlab.MeshSet()
-    ms.add_mesh(pymeshlab.Mesh(mesh.vertices, mesh.faces), mesh="in")
-    ms.apply_filter("simplification_quadric_edge_collapse_decimation",
-                    targetfacenum=target, preservetopology=True)
-    out = ms.current_mesh()
-    return trimesh.Trimesh(vertices=out.vertex_matrix(), faces=out.face_matrix(),
-                           process=False)
+    """Reduce a mesh for recognition with fast-simplification. The full scan is kept for deviation.
+
+    Raises ModuleNotFoundError with the report text when the package is not installed, so a run
+    says why it kept every face. The caller must not pass the result into a deviation measurement.
+    """
+    try:
+        import fast_simplification
+    except ModuleNotFoundError as ex:
+        raise ModuleNotFoundError(
+            "recognition reduction skipped (ModuleNotFoundError: No module named 'fast_simplification')") from ex
+    v = np.asarray(mesh.vertices, float)
+    f = np.asarray(mesh.faces)
+    if len(f) <= int(target):
+        return mesh
+    try:
+        out = fast_simplification.simplify(v, f, target_count=int(target))
+    except TypeError:
+        reduction = 1.0 - (float(target) / float(len(f)))
+        out = fast_simplification.simplify(v, f, target_reduction=float(min(0.99, max(0.0, reduction))))
+    import trimesh
+    pts, faces = out[0], out[1]
+    return trimesh.Trimesh(np.asarray(pts), np.asarray(faces), process=False)
 
 
 def check_units(mesh):
     """1.0.3: flag scale/units ambiguity.  Returns a dict with the largest extent, the assumed unit,
     and a flag when the part is large enough that mm vs inches is ambiguous (e.g. ~1,650 mm could be
     a 1,650 mm part or a ~65 inch part exported as mm).  Never rescalts automatically."""
-    ext = float(np.linalg.norm(np.ptp(np.asarray(mesh.vertices, axis=0), axis=0)))
+    ext = float(np.linalg.norm(np.ptp(np.asarray(mesh.vertices), axis=0)))
     info = {"largest_extent_mm": round(ext, 3)}
     if ext >= 1000.0:
         info["unit"] = "mm"

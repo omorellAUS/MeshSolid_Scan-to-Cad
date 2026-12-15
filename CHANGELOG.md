@@ -1,3 +1,9 @@
+# MeshSolid 2.0.7
+
+Honest results. A failed build is a named failure with its own exit code. The convex hull is written only with `--allow-approx`, keeps `end_reason: approx_hull` and the LOW ACCURACY label, and never passes. Exit codes are 0 pass, 2 bad options, 3 gate rejected, 4 builder failed, 5 crash, 6 run cap (`time_cap`). One engine run is capped at 90 minutes. The report stores each stage's start and duration, and a stage that overruns its limit stops the run. The splitter "no crossing" in `t_at_r` is a builder failure. Non-manifold edges are repaired or listed by count and location. `--gears off` warns when helical teeth are detected. The metrology verdict uses the class rms limit; the 0.03 mm scan-noise target is unchanged. Impeller post-build steps are timed. `fast-simplification` is an install requirement and is used for recognition only; deviation keeps the full scan.
+
+Item 1 baseline runs are not in this build. They need Olly's PC. `scripts/profile_x2b1941_207.bat` runs the item 0 profile twice under the cap.
+
 # MeshSolid 1.0.5
 
 Test generator and noise limit: procedural generation of 100+ synthetic parts with nasty cases (tiny fillets, thin walls, near-tangent faces, holes in the scan); noise limit measured from a repeat scan of one impeller, deciding whether 0.03 mm is reachable; scoring on feature recall and precision, valid solid, volume error, run time and rms, written to the scoreboard.

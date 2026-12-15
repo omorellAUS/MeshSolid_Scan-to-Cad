@@ -4,6 +4,7 @@ import pytest
 from scipy.interpolate import UnivariateSpline
 
 from meshsolid import impeller as I
+from meshsolid.errors import BuilderFailed
 
 
 def _curve(r, z):
@@ -38,7 +39,7 @@ def test_r_wide_reaches_rim_when_end_slope_bends_away():
     r = np.r_[np.linspace(30, 108, 50), 108 + 2.7 * np.sin(np.linspace(0, np.pi / 2, 12))[1:]]
     z = np.r_[np.linspace(60, 10, 50), 10 - 6 * (1 - np.cos(np.linspace(0, np.pi / 2, 12)))[1:]]  # TE round, r ends 110.7
     sp = _curve(r, z)
-    with pytest.raises(ValueError):
+    with pytest.raises(BuilderFailed):
         I.t_at_r(sp, 119.0, sp.t0, sp.t1 + 10)
     t, c = I.t_at_r_wide(sp, 119.0, sp.t0, sp.t1 + 10)
     assert c is not sp and abs((c(t) + t) / 2 - 119.0) < 1e-6      # the caller must build on the widened curve

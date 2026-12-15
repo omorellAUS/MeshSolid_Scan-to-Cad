@@ -408,9 +408,10 @@ def t_at_r_wide(sp, r0, ta, tb, frac=0.15):
     tip data stops at r 110.7 with a -2.2 end slope, so the extension never reaches the 119 mm rim).
     Returns (t, curve): the curve the t belongs to (the widened one on fallback; the caller must build on it,
     the original curve evaluated at that t lies elsewhere)."""
+    from .errors import BuilderFailed
     try:
         return t_at_r(sp, r0, ta, tb), sp
-    except ValueError:
+    except (ValueError, BuilderFailed):
         if not isinstance(sp, _Ext1):
             raise
         w = frac * (sp.t1 - sp.t0)
@@ -419,7 +420,20 @@ def t_at_r_wide(sp, r0, ta, tb, frac=0.15):
 
 
 def t_at_r(sp, r0, ta, tb):
-    return _root(lambda t: float(sp(t) + t) / 2 - r0, ta, tb)
+    """t where the meridional curve reaches radius r0. A miss is a named builder failure, not a crash."""
+    try:
+        return _root(lambda t: float(sp(t) + t) / 2 - r0, ta, tb)
+    except ValueError as ex:
+        if "no crossing" not in str(ex):
+            raise
+        from .errors import BuilderFailed
+        raise BuilderFailed(
+            "splitter impeller: no crossing in t_at_r",
+            stage="impeller",
+            builder="impeller.t_at_r",
+            features=["splitter meridional crossing"],
+            recogniser="impeller",
+        ) from ex
 
 
 def _fill_cells(Zc, good):

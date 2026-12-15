@@ -164,7 +164,7 @@ def test_honest_verdict_and_engine_limit_side_by_side():
     v = verdict(m, legacy_within_pct=100.0, accept_pct=95.0)
     # 1.0.1 dropped the 5 capped points and called it PASS; the target verdict fails on rms and keeps them as failures
     assert v["engine_limit"]["result"] == "PASS" and "0.0 % excluded" in v["engine_limit"]["label"]
-    assert v["target"]["result"] == "FAIL" and "rms_uncapped" in v["target"]["failed"]
+    assert v["target"]["result"] == "FAIL" and "class_rms" in v["target"]["failed"]
     ex = np.zeros(100, bool); ex[:6] = True                         # 6 % excluded by a named reason
     m2 = metrics(np.full(100, 0.01), ex, np.zeros(100, bool))
     v2 = verdict(m2, legacy_within_pct=100.0, accept_pct=95.0)

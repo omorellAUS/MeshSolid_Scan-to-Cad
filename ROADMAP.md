@@ -118,11 +118,10 @@ Done when:
 Tests (2.0.7 sets the pinned classes, so these use starting classes):
 
 ```
-python -m meshsolid LIGHT_BRACKET.stl -o bracket.step --report bracket.report.json --builder prismatic --fillets ladder --impeller off --gears off --screws off --splines off --accuracy printed
+python -m meshsolid LIGHT_BRACKET.stl -o bracket.step --report bracket.report.json --builder prismatic --fillets ladder --impeller off --gears off --screws off --accuracy printed
 python -m meshsolid STAGE3.stl -o impeller_off.step --report impeller_off.report.json --impeller on --fillets off --accuracy organic
 python -m meshsolid STAGE3.stl -o impeller.step --report impeller.report.json --impeller on --fillets ladder --accuracy organic
-python -m meshsolid merge PINION_A.stl PINION_B.stl -o pinion_merged.stl
-python -m meshsolid pinion_merged.stl -o pinion.step --report pinion.report.json --builder turned --fillets off --impeller off --gears off --screws off --splines off --accuracy machined
+python -m meshsolid PINION_A.stl --merge PINION_B.stl -o pinion.step --report pinion.report.json --builder turned --fillets off --impeller off --gears off --screws off --accuracy machined
 python -m meshsolid STAGE3.stl -o s3_classic.step --report s3_classic.report.json --impeller on --accuracy organic
 python -m meshsolid STAGE3.stl -o s3_fast.step --report s3_fast.report.json --impeller on --fuse-fast --accuracy organic
 python -m meshsolid x2b1941.stl -o x2b1941.step --report x2b1941.report.json --impeller on --fillets ladder --accuracy organic
@@ -258,6 +257,7 @@ python -m meshsolid triage parts_folder --model qwen3.5:9b --out triage.json
 
 ## Change log
 
+- 2026-12-15: 2.0.7 test commands drop --splines (the engine has no such flag) and merge with --merge B on the main CLI. Signed-off replan rev 4.
 - 2026-12-09: roadmap rewritten after 2.0.6 and frozen after review rounds with Olly. Final edits: all four class limits written out, `<pinned>` used for every command after 2.0.7, family ID check added as agent step 3, 2.0.3 precondition added, Cummins added to the baseline if it runs within 45 minutes.
 - 2026-12-09: pinned class defined with 10% headroom and computed offline from diagnostic baseline runs; Stage 3 baseline is the fillet-ladder run; Cummins and kk-and-k-s1 exceptions written in; 2.0.3 precondition reworded as unverified.
 - 2026-12-09: diagnostic baseline runs exempted from the diagnostic-fail rule; parts without 10% headroom pinned with a flag; Cummins vane column made conditional; baseline work put first in the 2.0.7 timebox.
