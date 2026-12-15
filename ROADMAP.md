@@ -93,6 +93,8 @@ Exception: the 2.0.7 baseline runs use diagnostic mode only to get the numbers a
 
 ## 2.0.7: real-scan fix release
 
+Superseded: 2.0.7 is now split into 2.0.7 to 2.0.10. See Replans, 15 Dec 2026.
+
 Timebox: 3 hours of build-agent time. Anything unfinished moves to 2.0.8, and the release notes list what was cut. The baseline work comes first inside the cap, after the agent steps in the Order section: `--gate diagnostic`, the offline pinned-class calculator, then the baseline runs. A missing baseline blocks every later release, so fixes are what get cut, never the baseline.
 
 Features:
@@ -256,8 +258,357 @@ python -m meshsolid triage parts_folder --model qwen3.5:9b --out triage.json
 
 ---
 
+## Replans
+
+### Replan 2026-12-09: additional features post roadmap (signed off 15 Dec 2026, amended by the 15 Dec replan)
+
+Source: review of nine open-source CAD tools (SolidCraft, SolidCore, build123d, CadQuery, OpenSCAD, FreeCAD 26.3, FreeCAD MCP, Zoo Design Studio, Sculta). Ideas only: no code is copied, and nothing is taken from GPL projects (Sculta, OpenSCAD).
+
+#### A. Mass properties and STEP round-trip check (2.0.7, behind the baseline)
+
+- Queued inside the 2.0.7 timebox after all baseline work. If the cap is hit, it moves to 2.0.8. The baseline already stores validity, so a slip loses nothing the baseline needs.
+- Round trip: write the STEP, re-read it, and compare validity and volume before and after. A difference is reported as export loss.
+- Volume uses the baseline's existing definition: absolute volume error against the scan. "Measurable" uses the 2.0.7 bracket rule: holes closed by a flat or minimal-area patch, counted only if the patched area is under 2% of the surface, otherwise "not measurable". This is the one definition of measurable volume in the repo.
+- Also reported: surface area, centre of gravity and inertia, labelled "geometric (unit density)", not physical.
+- The report schema gets a version number (`report_schema`). The baseline comparison uses an explicit list of compared columns (rms, p95, volume error, valid, pinned class). New fields never enter the comparison unless a dated replan adds them.
+
+#### B. Fillet failure diagnosis (2.0.8 by default, or 2.0.7 by trigger)
+
+- Trigger: if at least half of the failing parts in the 2.0.7 set trace to fillet failures, counted from the 2.0.6 PC test reports of Monday 14 Dec 2026, diagnosis takes A's slot in 2.0.7 and A moves to 2.0.8. Otherwise diagnosis goes into 2.0.8. Nothing else decides this.
+- Method: OCC often fails a fillet without naming the edge, so diagnosis tries edges individually and bisects groups to find every failing edge, not just the first.
+- Edge order is fixed by a stable key (edge midpoint sorted by x, then y, then z in the part frame, rounded to 1e-6 mm), so repeat runs match.
+- Diagnosis has its own time cap, separate from 2.0.5's 12 s per-group fillet limit: proposed 120 s per part, set in config. On hitting the cap it stops and reports "diagnosis incomplete" with the list of untested edges, and never overruns.
+- Rollback rule: if any concave internal junction ends without its fillet, the result gets `end_reason: fillet_incomplete` and a visible "fillets incomplete, not to gate" label in the report and in Fusion, the same pattern as `approx_hull`. It is a hard-rule fail ("fillet every concave internal junction") and never counts as a pass. The report lists every failed edge with its stable key and the OCC error.
+- Fillet order affects which edges succeed, so the diagnosis records the order it used. It does not search for a better order. That stays future work.
+- Tests: a synthetic fillet test part with one deliberately unfilletable edge and one with three. Both must report every failed edge, `fillet_incomplete`, and no pass. A forced-timeout run must report "diagnosis incomplete" with the untested edges listed. Two runs must give identical edge lists.
+
+#### C. One spec format (2.2.0, merges candidates #1 and #5)
+
+- The 2.2.0 JSON build spec is a single format: an ordered list of the same commands the engine runs, for example `{"command": "fillet", "params": {...}}`, with one plain-text file per part, readable enough to diff in git. There is no separate command-list format, so no migration is needed.
+- A failed run reports the step number, command, parameters and error, and exits non-zero.
+- The spec carries `spec_version`.
+- Privacy: specs hold real part dimensions. Before 2.2.0 specs are committed, confirm whether the repo is public. If it is, specs for customer parts stay out of git, like scans, or the repo goes private.
+
+#### D. Restricted MCP mode (2.3.1, the default and only mode)
+
+- The MCP server exposes only typed operations. There is no raw Python and no arbitrary shell.
+- File access is limited to an allowlist of named project folders, set in config.
+- Path checks resolve the full path first, then compare case-insensitively against the allowlist. They reject:
+  - `..` traversal;
+  - symlinks and junctions that point outside the allowlist;
+  - UNC paths (`\\server\share`, `\\?\`, `\\.\`);
+  - drive-relative paths (`D:foo`);
+  - 8.3 short names (expanded with the long-path API before comparing, or rejected if they can't be expanded);
+  - anything else outside the named folders.
+- Tests: one explicit test per rejected path form above, plus one allowed path in each named folder.
+- This adds to the existing 2.3.1 rules: the engine validates triage output and enforces the hard rules whatever triage says.
+
+#### E. BRep sewing and repair (conditional)
+
+- Trigger: at least two failures in the 2.0.6 PC tests trace to sewing or open-shell problems. Otherwise it is parked, and nothing goes on the roadmap.
+- If triggered, it is scheduled by a later dated replan, never mid-release.
+- Rules: sew at a fixed, recorded tolerance that never rises automatically. The tolerance used is written into the report and counted as deviation. Open shells are still refused, never closed silently.
+
+#### Change log line
+
+- 2026-12-09: additional features post roadmap added by replan: mass properties and STEP round trip in 2.0.7 behind the baseline (slips to 2.0.8 on cap); fillet diagnosis in 2.0.8, or 2.0.7 if at least half of the failing parts trace to fillets, with `fillet_incomplete` as a hard-rule fail; command-list spec merged into the 2.2.0 spec; restricted MCP mode as the 2.3.1 default with Windows path tests; sewing conditional on two or more sewing failures. Signed off by Olly on <date>.
+
+#### Amendments from the 15 Dec replan
+
+Checked against the 9 Dec file as written:
+- Windows path cases: present (UNC, `\\?\`, `\\.\`, drive-relative, 8.3, junctions,
+  symlinks, case-insensitive, one test each). No change.
+- B trigger denominator: amended to "the parts that failed their done line in the 14 Dec
+  2.0.6 tests, out of the 5 tested (bracket, pinion, Stage 3, x2b1941, Cummins)". Count:
+  2 of 5 trace to fillets. Not triggered.
+- B placement: by its own rule B would go to 2.0.8. This replan deliberately overrides
+  that and puts B in 2.0.10, alongside the fillet work it diagnoses. This is an override that needs Olly's sign-off.
+- 2.0.8 stub: superseded. 2.0.8 is now the hard-rule checks release in section 3.
+- Privacy: the 9 Dec text only had a check. It is now a decision point with a deadline:
+  before 2.2.0 starts, Olly decides "repo private" or "customer specs stay out of git".
+  2.2.0 does not start without that decision.
+- Export-loss threshold: the 9 Dec text had none. Now a STEP round trip fails if validity
+  changes, the solid count changes, or the volume differs by more than 0.01%.
+- E (sewing): 0 failures trace to sewing. Not triggered.
+
+### Replan 2026-12-15: after the 2.0.6 PC tests (signed off 15 Dec 2026, rev 4)
+
+Status: SIGNED OFF by Olly on 15 Dec 2026 (rev 4, with the two sign-off notes below). One sign-off covers this entry and the
+amended 9 Dec "Additional features post roadmap" entry (section 6).
+
+Rev 2 answers Olly's nine review points of 15 Dec, marked [R1] to [R9]. Rev 3 answers his
+second review, marked [S1] to [S9]. Rev 4 answers his third, marked [T1] to [T6].
+
+#### 1. Evidence snapshot (not a baseline) [R1]
+These are single runs of the 2.0.6 engine on Olly's PC (RTX 3060), 14 to 15 Dec 2026.
+They are evidence for this replan only. They are not a regression baseline: they are not
+two-run checked, one took 9 h, and several are failures or flawed passes.
+
+| Part | Result | Hard rules | Main cause |
+|---|---|---|---|
+| Light bracket (printed, prismatic) | FAIL, gate rejected after 99 s | n/a | Segmentation 64.9 s [S1]. One extrude, 2.8 deg off-axis. About 46% of the volume missing, max 25.8 mm off. Recognition good (holes 4.00 to 4.02, R1/R3, 30.00 spacing). All fillets skipped. |
+| Pinion A (machined, then printed) | FAIL, convex hull, about 22 min each | n/a | Gears off (a test-script error). Turned builder refused it (not axisymmetric). Segmentation took 636 s against its 300 s stage limit (over 2x) [S1]. The build stage ran about 635 s against its 600 s limit and the revolve fallback made 0 solids. 33 helical teeth detected but not used. |
+| Stage 3: classic, fast, fillets ladder | Valid, rms 0.050 and p95 0.100 (organic on numbers) | FAIL: rippled vanes, no fillets, blunt LE (r 0.795), blades short of the nose, flat nose | Fit tol 0.006 below facet sag 0.011 (likely cause of the ripple). Fuse-fast slower (1269 s against 720 s). All three outputs identical. |
+| x2b1941 (organic, fillets ladder) | Valid, rms 0.090, p95 0.152; best so far | FAIL: 0 of 58 fillets, wrong nose cone. Vanes smooth. | 2.03% of the solid unsupported (max 2.28 mm). 9.0 h run, almost all in the `impeller` stage (starts 20.6 s, lasts 32,465 s). The build inside it took 1543 s (blade fuse 1458 s). About 8.6 h passes after the valid solid with no log lines [T1]. `fast_simplification` missing. |
+| Cummins (rough_scan) | Named failure after 13.4 s engine time (30 s wall clock, exit 2) | n/a | Splitter impeller (8+8) found, then "no crossing" in impeller.py t_at_r. end_reason `crashed`. 8 non-manifold edges left unrepaired. |
+
+On Cummins, both numbers in the earlier summary were right but measured different things.
+The bat's 30 s is wall clock (Python start-up, imports and file pruning included). The
+report's 13.4 s is engine time. The log ends with a named FAILURE line, not a traceback,
+but end_reason is `crashed`. 2.0.7 makes it a proper builder failure (exit 4) with the
+stage and recogniser named.
+
+Note on timings [S1]: in 2.0.6 the report's `stage_times` records the elapsed time when each
+stage *starts* (pipeline.py `_stage`). Stage durations come from the `stages` block or from
+the difference between consecutive start times. Rev 2 misread the pinion's 636 s as coaxial
+refit. It was segmentation.
+
+x2b1941 8.6 h check, done 15 Dec from the existing report and log, no new run [T1]:
+- Stage start times: load_repair 0.0 s, normalise 16.3 s, impeller_probe 19.2 s,
+  impeller 20.6 s, done 32,485.9 s. So the `impeller` stage lasted 32,465 s (9.0 h),
+  matching its own `impeller.seconds`.
+- The 26 min is a duration, not a start time: `stages.build.seconds` = 1543.2 s, of which
+  the blade fuse (`fuse_base_blades`) was 1457.5 s. The log prints "fused (1541.0s)
+  valid=True" and then nothing until "done".
+- So the gap is after the build and inside the impeller stage. In 2.0.6 that covers the
+  fillet ladder (58 chains), rim slots, two deviation passes (tessellated at lin 0.01
+  against the scan) and the volume and unsupported-solid checks.
+- The report does carry "recognition reduction skipped (ModuleNotFoundError: No module
+  named 'fast_simplification')". The whole run therefore used the full 1,312,024-face
+  mesh. Recognition itself was fast (probe 1.3 s), so slow recognition is ruled out. The
+  missing module can only matter if a post-build step scales with face count, such as the
+  deviation passes.
+
+Pattern: recognition mostly works. Builders ignore it, fail silently into a hull, overrun
+their limits, and report passes that the geometry does not support.
+
+#### 2. Definitions used below
+- Timebox: build-agent time per release, 3 h, as in ROADMAP.md. [R3]
+- Run cap: wall-clock limit for one engine run on one part, 90 min. Hitting it gives
+  end_reason `time_cap`, exit 6 and no solid. [R3]
+- Cap versus the 2.3.0 batch timeout [S7]: the 90 min run cap is the absolute ceiling and
+  always wins. The 2.3.0 batch default of 45 min still applies to batch jobs, and a
+  `batch.json` override can raise one part up to 90 min, never above. The ROADMAP rule
+  "Cummins joins the baseline only if it runs within 45 minutes" is unchanged.
+- PC time [S6, T5]: the 3 h timebox is agent time only. Baseline runs need Olly's PC, two
+  runs of each: Stage 3 impeller ladder (35 min), classic (12 min) and fast (21 min), so
+  about 136 min; pinion (22 min) 44 min; bracket (2 min) 4 min; Cummins about 1 min;
+  x2b1941 between 52 min (26 min build, gap fixed) and 180 min (both runs to the cap).
+  Total about 4 to 6 h, using 14 Dec times.
+  These are overnight jobs, counted per release in the release notes, not in the timebox.
+- Hard-rule column: every baseline row carries smooth vanes, concave junctions filleted,
+  sharp LE and hub-to-nose join as pass, fail or "not checked yet". A part can pass its class on
+  numbers and still fail a hard rule, and the baseline must show it. [R1]
+- Hard-rule failures and regressions [S3]: until the 2.0.10 signed baseline update, a
+  hard-rule fail is recorded in the column only. It does not count as a regression and does
+  not fail the release's regression check, so 2.0.8 and 2.0.9 cannot fail on unchanged
+  parts. From the 2.0.10 sign-off on, a part whose hard rule passed and then fails is a
+  regression.
+- Hard-rule fail output [S3]: the STEP is still written. The report, log and Fusion add-in
+  show a visible HARD-RULE FAIL label naming the rule, the same way `fillet_incomplete`
+  works today. A hard-rule fail never counts as passing a done line.
+
+#### 3. Release order
+2.0.7 to 2.0.10 replace the old 2.0.7. Everything from 2.1.0 on keeps its frozen content
+and order, minus the items pulled forward here. Every release has a 3 h timebox; anything
+unfinished moves to the next release and is listed in the release notes. [R7]
+
+##### 2.0.7: honest results (3 h timebox, profiling first, then baseline)
+0. Find the 8.6 h first, before any baseline run [S2, T1, T2]. Section 1 already places
+   it after the build, inside the impeller stage. Item 0 does not wait for item 4:
+   - Add timers and log lines around each post-build step in impeller_run.py (fillet
+     ladder, rim slots, each deviation pass, volume and unsupported checks, STEP write).
+     This is a small change on its own, ahead of item 4's full stage accounting.
+   - Run x2b1941 twice under the 90 min cap, watched through the existing `stage_times`,
+     heartbeat file and the new log lines: once as on 14 Dec, once with
+     `fast-simplification` installed. Whatever step is running when a run hits the cap
+     is named in the log.
+   - Fix the step the logs name. If x2b1941 still hits the 90 min cap, its baseline row is
+     recorded as exit 6 with no numbers. That misses the 2.0.7 done line and triggers a
+     replan.
+1. Baseline exactly as ROADMAP.md says: agent steps, `--gate diagnostic`, the offline
+   pinned-class calculator, then two seeded runs per part on the 2.0.7 engine, frozen at
+   the end of 2.0.7. Adds the hard-rule column (all "not checked yet" until 2.0.8). [R1]
+2. No silent hull. A failed build exits with a named failure: stage, builder and the
+   features it could not place. The convex hull is written only with `--allow-approx`.
+   Even then it keeps end_reason `approx_hull`, the LOW ACCURACY label and the `_APPROX`
+   file name, and it never passes. This deliberately reverses the 2.0.3 "always return a
+   solid" behaviour. [R6]
+3. Exit codes: 0 pass, 2 bad options, 3 gate rejected, 4 builder failed, 5 crash,
+   6 run cap hit. Code 2 meant "gate rejected" in the 14 Dec runs, so the Fusion add-in
+   (outcome.py), run_tests.bat and test_addin.py change in the same release, and
+   test_addin.py gets one test per code. [R6]
+4. Stage limits enforced and every second of a run attributed to a named stage. The report
+   records each stage's start and duration, so start times cannot be misread as durations
+   again [S1]. The 90 min run cap applies.
+5. Cummins: the splitter "no crossing" becomes a named builder failure, then a fix if the
+   timebox allows. Non-manifold edges are repaired or listed by count and location.
+6. Gears off with helical teeth detected gives a warning that suggests gears auto.
+7. Metrology verdict: the `rms_uncapped <= 0.03` check is replaced by the class rms
+   limit. The 0.03 mm `scan_noise` noise target, the error budget and the ROADMAP note
+   that machined 0.020 sits next to the 0.03 noise target all stay unchanged. Only the
+   verdict check changes. [R5]
+8. ROADMAP.md test commands fixed. 2.0.6 has no `--splines` CLI flag: argparse rejects it
+   and cli.py has no such option, although the engine's params carry `splines: auto`
+   internally. So commands drop it, and any future flag is added on purpose. Merging is
+   `--merge B` on the main CLI. (`python -m meshsolid.merge_scans A B -o out` also exists
+   as a separate tool.) [R8]
+9. `fast-simplification` added to the install requirements.
+
+Moved out of 2.0.7: the hard-rule gate checks (now 2.0.8) [R3]. A (mass properties and
+STEP round trip) moves to 2.0.8 by default; it was only "if time" before.
+
+Done when: the baseline is frozen as the roadmap defines it. Every test ends in a PASS or
+a named failure with its own exit code, inside the 90 min cap. No `_APPROX` file is
+written without `--allow-approx`. Cummins ends in a named failure or builds. x2b1941
+finishes inside the cap with numbers no worse than 14 Dec, and the 8.6 h gap is explained.
+
+##### 2.0.8: hard-rule checks, calibrated (3 h timebox) [R3]
+Each check gets a numeric limit, tuned on Stage 3, x2b1941 and Cummins (if it builds)
+plus the synthetic families 0 to 7 with known good and bad versions. Limits are stored
+in the report and signed off before they gate anything.
+- Limits are relative to each scan's facet sag (Stage 3 0.011 mm, x2b1941 0.002 mm), not
+  absolute, so they transfer between scans [S5].
+- Validation on held-out data [S5]: synthetic impellers with a known injected ripple,
+  generated from the ROADMAP's held-out seed range and never used in tuning. Two real parts
+  alone only bracket a limit; they don't validate it.
+- Vane smoothness: curvature variation along the vane, relative to facet sag.
+- Leading edge: an LE round larger than the LE radius measured on the scan is refused.
+- Hub-to-nose join: gap measured on the solid geometry, not taken from a flag.
+- Fillets: each concave junction has an applied fillet or is listed as failed.
+Then A (mass properties and STEP round trip), if the timebox allows.
+From this release on, hard-rule fails follow the rules in section 2 [S3].
+
+Done when: on the held-out synthetic impellers every injected ripple fails and every clean
+one passes, as do the known-good and known-bad versions of families 0 to 7. Stage 3 fails
+smoothness, LE and join. x2b1941 passes smoothness. The baseline's hard-rule column is
+filled in, and because that changes the baseline, Olly signs off the filled column [S9].
+
+##### 2.0.9: recognition picks the builder (3 h timebox)
+Work goes in item order [T4]. Only the item 4 speed targets (120 s and 20 s) may overflow
+to 2.0.11. If any of items 1 to 3 (routing, prismatic, segmentation inside 300 s) is not done, that is a
+missed done line and triggers a short replan. The gear route (item 5) may also
+overflow, but PINION_A's done line then counts as missed.
+
+1. Routing: the recognised features choose the builder. Teeth go to gear, planes and holes
+   go to multi-direction prismatic, axisymmetric goes to turned. Flags still override.
+   Pulled forward from 2.1.0.
+2. Prismatic builder: several extrude directions, revolved and curved features (the
+   bracket's half-round boss and cross bore), and the extrude direction snapped to the axis.
+3. Segmentation inside its 300 s stage limit on every baseline part. It comes before the
+   gear route because 2.0.7 enforces stage limits, so PINION_A would stop at segmentation.
+4. Segmentation speed targets [S1, T6]: at most 120 s on PINION_A (was 636 s) and at most
+   20 s on the bracket (was 64.9 s). Method: first profile segmentation on PINION_A. The
+   working cause, per the pinion report, is the 22% of faces left unassigned, which
+   segmentation keeps reprocessing; the fix then assigns or drops those faces early. If the
+   profile shows another cause, the 120 s and 20 s targets are re-set with Olly at that
+   point; the 300 s limit in item 3 does not move. Rev 2 aimed these at coaxial refit by
+   mistake. The build stage also stays inside its 600 s limit on PINION_A (was about 635 s).
+5. Gear route for helical pinions.
+
+Done when: the bracket passes `printed` (95% within ±0.1 mm, volume within 1%, as ROADMAP).
+PINION_A builds one valid solid with teeth and passes `printed`, which is the ROADMAP's
+expected pinion class. [R7]
+
+##### 2.0.10: impeller quality (3 h timebox)
+This release is larger than 3 h [S8]. Work goes in item order. Items 1 and 2 are the
+core: missing either is a missed done line and triggers a short replan [T3]. Items 3 to
+5 may overflow to 2.0.11, listed in the release notes. The signed baseline update
+(item 6) always runs at the end, on whatever landed.
+
+1. Smooth vanes: the fit tolerance is never below the facet sag, plus a fairness limit.
+   Pulled forward from 2.1.1.
+2. Nose profile taken from the scan and a correct hub-to-nose join, on both Stage 3 and
+   x2b1941.
+3. Fillets actually applied at the roots and the nose, together with B (fillet diagnosis).
+4. Sharp leading edges.
+5. Fuse speed [S4]: this LOOSENS the roadmap target, which was the whole Stage 3
+   `--fuse-fast` run under 5 min. The new targets are the blade fuse alone at most 5 min,
+   and the whole Stage 3 run under 15 min. Reason: the whole run also includes load,
+   segmentation, fitting and fillets, which `--fuse-fast` cannot speed up, and on 14 Dec
+   the classic run alone took 12 min. Rev 2 called this "the original target, kept", which
+   was wrong. If Olly does not accept the loosening, the original 5 min whole-run target
+   stands and is listed as unmet.
+6. Signed baseline update for Stage 3 and x2b1941 [R2]. Smoothing the vanes is expected
+   to raise Stage 3's rms against the scan, because the current rms comes from vanes that
+   follow the facets. Fillets and the nose profile move x2b1941's numbers. For these two
+   parts only, the regression rule is replaced, just for this release, by:
+   - all four hard rules pass;
+   - each part still passes its pinned class;
+   - every changed number is listed with its old and new values and a reason.
+   Olly signs off the new rows, which then become the baseline.
+
+Done when: Stage 3 and x2b1941 pass the vane-smoothness and hub-to-nose join checks
+inside their pinned class, and the baseline update is signed off. Fillet and leading-edge
+checks join the done line in whichever release lands them (2.0.10 or 2.0.11). Rev 3 let
+the whole done line move with overflow, which removed the stop-and-replan rule; that is
+withdrawn [T3].
+
+##### Unchanged after that
+2.1.0 region map (minus the routing, now in 2.0.9). 2.1.1 (minus smooth vanes, now in
+2.0.10). 2.1.2 refine loop plus Hirth teeth. 2.2.0 Fusion timeline plus one command-list
+spec (C). 2.3.0 batch runs. 2.3.1 MCP, restricted mode by default (D), plus Qwen triage.
+
+#### 4. x2b1941 as reference [R4]
+x2b1941 is the reference for accuracy numbers and vane smoothness only. It fails two hard
+rules (0 of 58 fillets, wrong nose cone). Those must improve, not be preserved.
+Its 2.03% unsupported solid fails the fixed 0.5% solid-to-scan check. That limit stays
+fixed, not class-based: unsupported solid is invented material, and the likely source here
+is the wrong nose cone (max 2.28 mm). x2b1941 is recorded as failing that check until
+2.0.10 fixes the nose.
+
+#### 5. Open items with owners [R8]
+- PINION_B: Olly. The merge test is blocked until PINION_B.stl is supplied or confirmed
+  not to exist. Until then the merge done line reads "blocked: no PINION_B" and does not
+  count as a pass or a fail.
+- Test-script fixes: the pinion uses `--gears auto`, and exit-code labels follow section 3.
+
+#### 6. Amendments to the 9 Dec entry [R9]
+Checked against the 9 Dec file as written:
+- Windows path cases: present (UNC, `\\?\`, `\\.\`, drive-relative, 8.3, junctions,
+  symlinks, case-insensitive, one test each). No change.
+- B trigger denominator: amended to "the parts that failed their done line in the 14 Dec
+  2.0.6 tests, out of the 5 tested (bracket, pinion, Stage 3, x2b1941, Cummins)". Count:
+  2 of 5 trace to fillets. Not triggered.
+- B placement: by its own rule B would go to 2.0.8. This replan deliberately overrides
+  that and puts B in 2.0.10, alongside the fillet work it diagnoses. This is an override that needs Olly's sign-off.
+- 2.0.8 stub: superseded. 2.0.8 is now the hard-rule checks release in section 3.
+- Privacy: the 9 Dec text only had a check. It is now a decision point with a deadline:
+  before 2.2.0 starts, Olly decides "repo private" or "customer specs stay out of git".
+  2.2.0 does not start without that decision.
+- Export-loss threshold: the 9 Dec text had none. Now a STEP round trip fails if validity
+  changes, the solid count changes, or the volume differs by more than 0.01%.
+- E (sewing): 0 failures trace to sewing. Not triggered.
+
+#### 7. Sign-off notes (15 Dec 2026), carried into the 2.0.7 and 2.0.9 release notes
+1. 2.0.7 item 0: suspect the fillet ladder before the deviation passes. Stage 3's ladder
+   run took 35 min against 12 min for classic on a 129k-face mesh. Checked in the existing
+   x2b1941 report: the fillets block has no per-chain seconds (totals 58 chains, 0 applied,
+   5 reduced, 53 skipped, 0 timed out; 37 "no matching solid edge", 8 "radius not
+   fitted", 8 "fillet would not build"). Fillet attempts are capped at 12 s each over 4
+   scales, so the attempts alone are bounded at minutes. The unbounded, untimed parts are
+   chain detection (`detect_fillet_chains`) on the full 1.31M-face mesh, and the edge
+   matching behind the 37 "no matching solid edge" skips. These are the first suspects.
+   Timers go around every post-build step, including the STEP write.
+2. 2.0.9 item 4: the segmentation speed-up must not throw away tooth faces. The 22%
+   unassigned faces on PINION_A are probably the helical flanks. Added to item 4's done
+   line: PINION_A still detects its 33 teeth after the speed-up. "Segmentation keeps
+   reprocessing them" stays a hypothesis for the profile step.
+Item 0 needs a handoff (agent adds timers, Olly runs on the PC, agent fixes); waiting time
+is not agent time, so the 3 h timebox holds.
+
+#### Change log
+- 15 Dec 2026: replan after the 2.0.6 tests, rev 2 after Olly's first review, rev 3 after
+  his second (segmentation timing fix, 8.6 h profiling first, hard-rule regression and
+  output rules, fuse target marked as loosened, scale-free calibration with held-out
+  synthetic data, PC hours, cap precedence, 2.0.10 priority order, column sign-off), rev 4
+  after his third (8.6 h located after the build from the existing report, profiling
+  decoupled from item 4, core items in 2.0.9 and 2.0.10 can't overflow, 2.0.9 order, PC
+  hours 4 to 6 h, segmentation method). Signed off by Olly on 15 Dec 2026, with two sign-off notes (section 7).
+
 ## Change log
 
 - 2026-12-09: roadmap rewritten after 2.0.6 and frozen after review rounds with Olly. Final edits: all four class limits written out, `<pinned>` used for every command after 2.0.7, family ID check added as agent step 3, 2.0.3 precondition added, Cummins added to the baseline if it runs within 45 minutes.
 - 2026-12-09: pinned class defined with 10% headroom and computed offline from diagnostic baseline runs; Stage 3 baseline is the fillet-ladder run; Cummins and kk-and-k-s1 exceptions written in; 2.0.3 precondition reworded as unverified.
 - 2026-12-09: diagnostic baseline runs exempted from the diagnostic-fail rule; parts without 10% headroom pinned with a flag; Cummins vane column made conditional; baseline work put first in the 2.0.7 timebox.
+- 2026-12-15: two replans signed off by Olly (9 Dec additional features, amended; 15 Dec post-2.0.6 tests, rev 4). 2.0.7 split into 2.0.7 to 2.0.10.
