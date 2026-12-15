@@ -280,19 +280,18 @@ def _warn_helical_teeth_when_gears_off(mesh, tol, rep):
     """When the user turned gears off, say so if helical teeth are still on the mesh. Does not build them."""
     try:
         from . import gear as G
-        spec, info = G.analyse(mesh, tol, n_samples=40000)
+        spec, _info = G.probe_helical(mesh, tol)
     except Exception as exc:  # noqa: BLE001
         rep.setdefault("warnings", []).append(f"gear check with --gears off did not finish ({type(exc).__name__})")
         return
-    hand = None
-    if spec is not None:
-        hand = getattr(spec, "hand", None)
-    if hand is None and isinstance(info, dict):
-        hand = info.get("hand")
-    if hand in ("left", "right", "helical"):
-        rep.setdefault("warnings", []).append(
-            "helical gear teeth are on this mesh, but --gears is off, so they were not built. "
-            "Use --gears auto to build them.")
+    text = None
+    try:
+        from .gear import helical_teeth_warning
+        text = helical_teeth_warning(spec)
+    except Exception:  # noqa: BLE001
+        text = None
+    if text:
+        rep.setdefault("warnings", []).append(text)
 
 
 def _stamp_end_reason(rep):

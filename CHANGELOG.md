@@ -11,7 +11,8 @@ Honest results, on the 2.0.6 engine. Not a release.
 - A Cummins splitter with no radius crossing is a named builder failure (`impeller` / `t_at_r`, exit 4). The wide retry still runs first.
 - `--gears off` warns when helical teeth are on the mesh.
 - The metrology verdict uses the class rms (machined 0.020, printed 0.050, organic 0.100, rough_scan 0.250). The 0.03 mm scan-noise target in the measurement spec is unchanged.
-- `fast-simplification` is a dependency. Deviation stays on the full scan.
+- `fast-simplification` is a dependency and is the first recognition decimator. Deviation stays on the full scan. Quadric collapse remains the fallback.
+- A non-manifold edge shared by exactly three faces drops the smallest face when that makes the edge manifold. Edges that remain are listed by count and midpoint.
 - `scripts/profile_x2b1941_207.bat` runs the organic impeller profile twice under the cap.
 
 Sign-off notes carried from the 15 Dec 2026 replan:

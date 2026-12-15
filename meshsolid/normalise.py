@@ -168,13 +168,28 @@ def check_units(mesh):
 def decimate_for_recognition(mesh, target=300_000):
     """A new mesh of about ``target`` faces for recognition. The caller's mesh is not modified.
 
-    Uses quadric edge collapse when pymeshlab is available, otherwise trimesh's quadric
-    decimator. Raises if both fail; the caller keeps the full mesh.
+    fast-simplification is tried first. Deviation keeps the full scan (see recognition_meshes).
+    Quadric edge collapse is the fallback. Raises if every method fails; the caller keeps the full mesh.
     """
     import trimesh
     target = int(target)
     if len(mesh.faces) <= target:
         return mesh
+    try:
+        import fast_simplification
+        v = np.asarray(mesh.vertices, float)
+        f = np.asarray(mesh.faces)
+        try:
+            out = fast_simplification.simplify(v, f, target_count=target)
+        except TypeError:
+            reduction = 1.0 - (float(target) / float(len(f)))
+            out = fast_simplification.simplify(v, f, target_reduction=float(min(0.99, max(0.0, reduction))))
+        pts, faces = out[0], out[1]
+        reduced = trimesh.Trimesh(np.asarray(pts), np.asarray(faces), process=False)
+        if len(reduced.faces) > 0:
+            return reduced
+    except Exception:
+        pass
     try:
         import pymeshlab
         ms = pymeshlab.MeshSet()
