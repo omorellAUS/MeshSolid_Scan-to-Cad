@@ -1353,7 +1353,15 @@ def run(scan_path, solid_path, out_dir, range_mm=None, symmetric=True, pass_tol=
             elif ff_decision is not None:
                 st["balance_cuts"] = ff_decision["balance_cuts"]
                 st["exclusions"] = ff_decision
-        vd = _verdict(sm, st["within_pass_pct"], accept_pct, spec=_spec)
+        _acc = None
+        if conv:
+            try:
+                _acc_rep = json.loads(Path(conv).read_text())
+                _acc_raw = _acc_rep.get("accuracy")
+                _acc = _acc_raw.get("class") if isinstance(_acc_raw, dict) else _acc_raw
+            except (OSError, ValueError, AttributeError):
+                _acc = None
+        vd = _verdict(sm, st["within_pass_pct"], accept_pct, spec=_spec, accuracy=_acc)
         st["spec_metrics"] = sm
         try:
             from .support_gate import solid_to_scan, merge_into_verdict

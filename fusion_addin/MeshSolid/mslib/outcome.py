@@ -66,6 +66,17 @@ def verdict_line(rep):
 
 
 def explain(rc, rep, log_path, timeout_s=None, step_path=None):
+    """Plain-language outcome. exit_code matches the CLI: 0 pass, 2 bad options, 3 gate, 4 builder, 5 crash, 6 run cap, 124 cancel."""
+    out = _explain_body(rc, rep, log_path, timeout_s=timeout_s, step_path=step_path)
+    try:
+        from meshsolid.exitcodes import exit_code
+        out["exit_code"] = exit_code(rep if isinstance(rep, dict) else None, rc)
+    except Exception:  # noqa: BLE001
+        out["exit_code"] = rc
+    return out
+
+
+def _explain_body(rc, rep, log_path, timeout_s=None, step_path=None):
     """-> dict(kind, title, message, hint, importable, step)."""
     tail = log_tail(log_path)
     tail_txt = ("\n\nLast engine log lines:\n" + "\n".join(tail)) if tail else ""
@@ -90,12 +101,12 @@ def explain(rc, rep, log_path, timeout_s=None, step_path=None):
     if vl:
         dl = (dl + "\n" + vl) if dl else vl
     step = rep.get("step") or step_path
-    if status == "ok_approx" and step and os.path.exists(step):
-        return dict(kind="approx", title="Approximate solid", importable=True, step=step,
-                    message=("LOW ACCURACY. This STEP is an approximate solid (file name ends in _APPROX). "
+    if rep.get("end_reason") == "approx_hull" or (status == "ok_approx" and step and os.path.exists(step)):
+        return dict(kind="approx", title="LOW ACCURACY", importable=False, step=step,
+                    message=("LOW ACCURACY. This STEP is an approximate hull (file name ends in _APPROX). "
                              "It is not a pass against the selected class. "
                              + (rep.get("approximate") or {}).get("warning", "")),
-                    hint="Check the approximate area and volume in the report before machining or printing from it.")
+                    hint="It was written only because approximate output was allowed. It is not a measured solid.")
     if status == "ok" and step and os.path.exists(step):
         return dict(kind="ok", title="Solid ready", importable=True, step=step,
                     message=("The engine built one valid solid within its own deviation limits (engine-limit result); "

@@ -2,8 +2,20 @@
 scan-only geometry and balance cuts excluded -> STEP + report."""
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
+
+
+def _log_impeller(rep, name, started):
+    """One post-build line: [impeller] <step> (<s>s), also stored on impeller.post_build."""
+    dt = time.perf_counter() - started
+    print(f"[impeller] {name} ({dt:.3f}s)", file=sys.stderr, flush=True)
+    block = rep.get("impeller")
+    if not isinstance(block, dict):
+        block = {}
+        rep["impeller"] = block
+    block.setdefault("post_build", {})[name] = round(dt, 3)
 
 import numpy as np
 
@@ -121,6 +133,7 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
     # when the builder can; concentric bores/registers stay with the hub.  rim_slots auto
     # does not cut on impellers — a one-off back-face slot is class (a), not design geometry.
     ff_vmask = np.zeros(len(mesh.vertices), bool)
+    _t = time.perf_counter()
     try:
         from . import face_features as FF
         ff, ff_vmask = FF.classify_mesh(mesh, spec.frame.a0, spec.frame.u, spec.frame.e1, spec.r_te,
@@ -130,8 +143,10 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
         imp["face_features"] = ff.get("summary")
     except Exception as ex:  # noqa: BLE001
         rep["face_features"] = {"error": f"{type(ex).__name__}: {ex}"}
+    _log_impeller(rep, "face_features", _t)
     if getattr(pr, "fillets", "off") == "ladder" and shape is not None:
         from .fillet_ladder import apply_ladder
+        _t = time.perf_counter()
         try:
             filleted, fillet_report = apply_ladder(
                 shape, mesh, "ladder", le_tip=_le_tip_skip(spec),
@@ -143,13 +158,16 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
             rep["fillets"] = {"error": f"{type(exc).__name__}: {exc}", "chains": [],
                               "totals": {"chains": 0, "applied": 0, "reduced": 0, "skipped": 0, "timed_out": 0}}
             rep.setdefault("warnings", []).append(f"fillet ladder failed ({rep['fillets']['error']}). The unfilleted solid was kept.")
+        _log_impeller(rep, "fillet_ladder", _t)
     if getattr(pr, "rim_slots", "auto") == "on":
+        _t = time.perf_counter()
         try:
             from .rim_slots import apply as _rs_apply
             shape, rep["rim_slots"] = _rs_apply(mesh, shape, spec.frame.a0, spec.frame.u, spec.frame.e1, spec.r_te,
                                                 pr.rim_slots, log=lambda *a: None)
         except Exception as ex:  # noqa: BLE001
             rep["rim_slots"] = {"error": f"{type(ex).__name__}: {ex}"}
+        _log_impeller(rep, "rim_slots", _t)
     elif getattr(pr, "rim_slots", "auto") != "off":
         rep["rim_slots"] = {"skipped": "rim_slots=auto does not cut on impellers; "
                              "end-face features are classified by face_features "
@@ -159,7 +177,9 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
     # freeform B-spline faces: a 0.01 mm chord deflection (the distance error bound) is far below the fit tolerance; the angular
     # deflection only smooths normals, and a tight one exploded the triangle count on CAD-scan blades (0.5 rad); keeps the
     # tessellation (and the closest-point search) to ~1M triangles
+    _t = time.perf_counter()
     dev, _, dv, face_dev, solid_mesh = deviation(mesh, shape, labels, lin=0.01, ang=0.5)
+    _log_impeller(rep, "deviation_mesh_to_solid", _t)
     # scan-only geometry (stub/fixture beyond the model, cap) and balance cuts: excluded and listed
     F = spec.frame
     P = np.c_[(mesh.vertices - F.a0) @ F.e1, (mesh.vertices - F.a0) @ F.e2, (mesh.vertices - F.a0) @ F.u]
@@ -254,7 +274,8 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
                             rms=float(vd_now.get("rms", 0.0)), p95=float(vd_now.get("p95", 0.0)),
                             class_rms=class_rms, class_p95=class_p95, rule=gate_basis)
         rep["verdict"] = engine_verdict(dv, _ev, accepted, "engine acceptance gate: " + rep["deviation"]["acceptance"]["basis"]
-                                        + f" ({gate_basis})")
+                                        + f" ({gate_basis})",
+                                        accuracy=getattr(pr, "accuracy", None) or "machined")
         if isinstance(rep.get("verdict"), dict):
             rep["verdict"]["plain"] = rep["deviation"]["acceptance"].get("summary")
     except Exception as _e:  # noqa: BLE001
@@ -269,15 +290,18 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
             he_zones.append({"type": "cyl", "point": np.asarray(F.a0, float).tolist(),
                              "dir": np.asarray(F.u, float).tolist(), "r": 0.5 * float(bore) + 0.1,
                              "reason": "hand-entered feature", "kind": "bore"})
+        _t = time.perf_counter()
         rep["deviation"]["solid_to_scan_gate"] = solid_to_scan(
             mesh, solid_mesh, excluded_vertices=_ev if "_ev" in dir() else None, ignore_zones=he_zones)
         merge_into_verdict(rep.get("verdict"), rep["deviation"]["solid_to_scan_gate"])
         from .support_gate import attach_missing_material
         attach_missing_material(rep, rep["deviation"]["solid_to_scan_gate"])
+        _log_impeller(rep, "solid_to_scan", _t)
     except Exception as _e:  # noqa: BLE001
         rep["deviation"]["solid_to_scan_gate"] = {"error": f"{type(_e).__name__}: {_e}"}
         from .support_gate import attach_missing_material
         attach_missing_material(rep, None)
+    _t = time.perf_counter()
     try:
         from .exclusions import publish as _publish_exclusions, hand_entered_volume_mm3, volume_check
         caps = {"depth_mm": getattr(pr, "balance_depth_cap_mm", 5.0),
@@ -290,11 +314,14 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
         rep["volume_check"] = volume_check(binfo.get("volume"), (rep.get("mesh") or {}).get("volume"), he_vol)
     except Exception as _e:  # noqa: BLE001
         rep.setdefault("warnings", []).append(f"exclusion / volume check skipped ({type(_e).__name__}: {_e})")
+    _log_impeller(rep, "volume_unsupported", _t)
     from .pipeline import CURRENT
     full = CURRENT.get("deviation_mesh")
     ply_mesh = mesh
     if full is not None and full is not mesh:
+        _t = time.perf_counter()
         dev_f, _, dv_f, _, _ = deviation(full, shape, None, lin=0.01, ang=0.5)
+        _log_impeller(rep, "deviation_full_resolution", _t)
         rep["deviation"]["mesh_vertices_to_solid_recognition"] = rep["deviation"].get("mesh_vertices_to_solid")
         rep["deviation"]["mesh_vertices_to_solid"] = dev_f["mesh_vertices_to_solid"]
         rep["deviation"]["solid_to_mesh_recognition"] = rep["deviation"].get("solid_to_mesh")
@@ -308,8 +335,10 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
         from .deviation import save_deviation_ply
         save_deviation_ply(ply_mesh, dv, deviation_ply)
     if accepted and out_step:
+        _t = time.perf_counter()
         write_step(shape, out_step); rep["step"] = str(out_step); rep["status"] = "ok"
         rep["end_reason"] = "ok"
+        _log_impeller(rep, "step_write", _t)
     elif not accepted:
         rep["status"] = "failed"
         rep["end_reason"] = "rejected_by_gate"

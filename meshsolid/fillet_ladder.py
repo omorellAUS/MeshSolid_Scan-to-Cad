@@ -7,6 +7,8 @@ original shape in place.
 from __future__ import annotations
 
 import math
+import sys
+import time
 
 import numpy as np
 
@@ -169,11 +171,18 @@ def apply_ladder(shape, mesh, mode="off", skip_points=None, le_tip=None, timeout
         return shape, None
     if shape is None:
         return None, {"error": "no solid to fillet", "chains": [], "totals": _empty_totals()}
+    import sys
+    import time
+    t_detect = time.perf_counter()
     try:
         chains = detect_fillet_chains(mesh)
     except ValueError as exc:
         return shape, {"error": str(exc), "chains": [], "totals": _empty_totals()}
-    return fillet_ladder(shape, chains, timeout_s=timeout_s, skip_points=skip_points, le_tip=le_tip)
+    detect_s = time.perf_counter() - t_detect
+    print(f"[impeller] detect_fillet_chains ({detect_s:.3f}s)", file=sys.stderr, flush=True)
+    built, report = fillet_ladder(shape, chains, timeout_s=timeout_s, skip_points=skip_points, le_tip=le_tip)
+    report["detect_fillet_chains_s"] = round(detect_s, 3)
+    return built, report
 
 
 def _empty_totals():
@@ -192,6 +201,7 @@ def fillet_ladder(shape, chains, timeout_s=GROUP_TIMEOUT_S, scales=SCALES, skip_
         report["error"] = f"{type(exc).__name__}: {exc}"
         return shape, report
     report["chains"] = rows
+    report["edge_matching_s"] = round(sum(float(r.get("match_s") or 0.0) for r in rows), 3)
     for row in rows:
         report["totals"]["chains"] += 1
         status = row["status"]
@@ -217,17 +227,25 @@ def fillet_summary(report):
 def _run_ladder(shape, chains, timeout_s, scales, skip_points, le_tip):
     rows = []
     ready = []
+    match_total = 0.0
     for chain in chains:
         row = {"id": chain.get("id"), "fitted_radius_mm": chain.get("fitted_radius_mm"),
                "applied_radius_mm": None, "status": "skipped", "reason": chain.get("reason")}
         if row["reason"]:
+            row["seconds"] = 0.0
             rows.append(row)
             continue
         if chain.get("fitted_radius_mm") is None:
             row["reason"] = "radius not fitted"
+            row["seconds"] = 0.0
             rows.append(row)
             continue
+        t_match = time.perf_counter()
         edge = _match_edge(shape, chain)
+        match_s = time.perf_counter() - t_match
+        row["match_s"] = round(match_s, 3)
+        row["seconds"] = round(match_s, 3)
+        match_total += match_s
         if edge is None:
             row["reason"] = "no matching solid edge"
             rows.append(row)
@@ -236,7 +254,11 @@ def _run_ladder(shape, chains, timeout_s, scales, skip_points, le_tip):
             row["reason"] = _blocked(edge["mid"], skip_points, le_tip)
             rows.append(row)
             continue
+        t_try = time.perf_counter()
         worked = _largest_scale(shape, edge["edge"], float(chain["fitted_radius_mm"]), scales, timeout_s)
+        try_s = time.perf_counter() - t_try
+        row["attempt_s"] = round(try_s, 3)
+        row["seconds"] = round(match_s + try_s, 3)
         if worked is None:
             row["status"] = "timed out" if _LAST_TIMEOUT["hit"] else "skipped"
             row["reason"] = "timed out" if _LAST_TIMEOUT["hit"] else "fillet would not build"
@@ -244,6 +266,7 @@ def _run_ladder(shape, chains, timeout_s, scales, skip_points, le_tip):
             continue
         ready.append((chain, edge["mid"], worked, row))
         rows.append(row)
+    print(f"[impeller] edge matching ({match_total:.3f}s)", file=sys.stderr, flush=True)
     if not ready:
         return rows, shape
     combined = _combine(shape, ready, scales, timeout_s)
