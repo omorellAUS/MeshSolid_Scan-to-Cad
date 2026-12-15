@@ -407,10 +407,12 @@ def t_at_r_wide(sp, r0, ta, tb, frac=0.15):
     end window bends the extension away from r0 (a tip curve ending in a TE round / rim step, KK&K stage 1:
     tip data stops at r 110.7 with a -2.2 end slope, so the extension never reaches the 119 mm rim).
     Returns (t, curve): the curve the t belongs to (the widened one on fallback; the caller must build on it,
-    the original curve evaluated at that t lies elsewhere)."""
+    the original curve evaluated at that t lies elsewhere). A BuilderFailed from the short window is retried
+    the same way as ValueError; the wide retry's BuilderFailed is the named failure."""
+    from .errors import BuilderFailed
     try:
         return t_at_r(sp, r0, ta, tb), sp
-    except ValueError:
+    except (ValueError, BuilderFailed):
         if not isinstance(sp, _Ext1):
             raise
         w = frac * (sp.t1 - sp.t0)
@@ -419,7 +421,16 @@ def t_at_r_wide(sp, r0, ta, tb, frac=0.15):
 
 
 def t_at_r(sp, r0, ta, tb):
-    return _root(lambda t: float(sp(t) + t) / 2 - r0, ta, tb)
+    """t where the curve reaches radius r0. No crossing is a named builder failure, not a bare ValueError."""
+    from .errors import BuilderFailed
+    try:
+        return _root(lambda t: float(sp(t) + t) / 2 - r0, ta, tb)
+    except ValueError as exc:
+        if "no crossing" in str(exc):
+            raise BuilderFailed(
+                "impeller", "t_at_r",
+                f"no crossing in [{float(ta):g}, {float(tb):g}] for r={float(r0):g}") from exc
+        raise
 
 
 def _fill_cells(Zc, good):

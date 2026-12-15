@@ -114,7 +114,7 @@ def format_build_line(rep) -> str:
             f"faces={b.get('n_faces')} volume={float(volume):.3f} (mesh {rep.get('mesh', {}).get('volume')})")
 
 
-def main(argv=None):
+def build_parser():
     ap = argparse.ArgumentParser(prog="python -m meshsolid",
                                  description="Mesh (STL/OBJ) -> analytic B-rep solid (STEP) for prismatic parts")
     ap.add_argument("input")
@@ -185,12 +185,21 @@ def main(argv=None):
                     help="pre-recognition normalise stage: 'report' stores the scan->normalised 4x4 only; 'apply' builds "
                          "axis-up / nose-up in mm and maps the STEP + deviation map back to the scan frame")
     ap.add_argument("--time-budget", type=float, default=float(os.environ.get("MESHSOLID_TIME_BUDGET", 0) or 0),
-                    help="wall-clock budget in s (0 = none); past it the report says timeout + stage (watchdog)")
+                    help="wall-clock budget in s (0 = the run cap). Cannot exceed --run-cap.")
+    ap.add_argument("--run-cap", type=float, default=5400.0,
+                    help="absolute run cap in seconds (default and ceiling 5400). Hitting it is end_reason time_cap, exit 6, and no solid.")
+    ap.add_argument("--allow-approx", action="store_true",
+                    help="if every builder fails, write an _APPROX convex hull marked LOW ACCURACY. It never passes. Off by default: no hull is written.")
     ap.add_argument("--note", action="append", default=[], help="note copied into the report (repeatable)")
     ap.add_argument("--max-tools", type=int, default=80, help="max surfaces for cell decomposition")
     ap.add_argument("--no-round", action="store_true")
     ap.add_argument("--measure", action="append", default=[], metavar="NAME=VALUE",
                     help="physical measurement to check against a named dimension (e.g. D3=40.02)")
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
     a = ap.parse_args(argv)
     from . import device as D
     try:
@@ -209,7 +218,7 @@ def main(argv=None):
         except MergeError as exc:
             print("status: failed")
             print("FAILURE:", exc)
-            return 1
+            return 2
         print(f"merge: rms {merge_report['registration_rms_mm']} mm  "
               f"overlap {100 * merge_report['overlap']:.1f}%")
         a.input = merged
@@ -222,7 +231,8 @@ def main(argv=None):
                backface_ring_mm=a.backface_ring_mm,
                balance_cuts=a.balance_cuts, rim_slots=a.rim_slots, gears=a.gears, gear_build=a.gear_build,
                impeller=a.impeller, normalise=a.normalise, screws=a.screws, bearing_build=a.bearing_build, notes=tuple(a.note),
-               time_budget_s=a.time_budget, accuracy=a.accuracy, mesh_source=a.mesh_source, parts_csv=a.parts,
+               time_budget_s=a.time_budget, run_cap_s=a.run_cap, allow_approx=bool(a.allow_approx),
+               accuracy=a.accuracy, mesh_source=a.mesh_source, parts_csv=a.parts,
                balance_depth_cap_mm=a.balance_depth_cap, balance_area_cap_mm2=a.balance_area_cap,
                fuse_bench=a.fuse_bench, fuse_fast=a.fuse_fast, fillets=a.fillets)
     rep, *_ = run(a.input, a.output, a.report, p, a.deviation_ply, a.preview, meas or None)
@@ -268,7 +278,8 @@ def main(argv=None):
         deleted = prune_job_folder(a.report, a.preview, a.deviation_ply)
         if deleted:
             print(f"pruned: deleted {len(deleted)} file(s); kept STEP, reports and logs")
-    return 0 if rep["status"] == "ok" else 2
+    from .exitcodes import exit_code
+    return exit_code(rep)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,24 @@
+# MeshSolid 2.0.7.1
+
+Honest results, on the 2.0.6 engine. Not a release.
+
+2.0.7 was built on the 1.0.6 line and published before the 2.0.0–2.0.6 history was on main. That build is withdrawn: it does not contain the 2.0.x engine. 2.0.7.1 ports the same honest-results behaviour onto tag 2.0.6, and every 2.0.6 option still runs.
+
+- Exit codes: 0 pass, 2 bad options, 3 gate rejected, 4 builder failed (including an approximate hull), 5 crash, 6 run cap. Cancel stays 124.
+- `--run-cap` defaults to 5400 s and cannot be set higher. A shorter `--time-budget` still applies. Hitting the cap is `time_cap`, exit 6, and no solid.
+- `--allow-approx` is the only way to write a convex hull. The file is `*_APPROX.step`, the verdict is LOW ACCURACY, and it never passes. Without the flag, a failed build writes no hull.
+- Stage records store `start_s` and `duration_s`. Impeller post-build steps log `[impeller] <step> (<s>s)` and store the seconds on `impeller.post_build`. Fillet rows carry per-chain seconds, including the edge match behind "no matching solid edge". `detect_fillet_chains` is timed on its own.
+- A Cummins splitter with no radius crossing is a named builder failure (`impeller` / `t_at_r`, exit 4). The wide retry still runs first.
+- `--gears off` warns when helical teeth are on the mesh.
+- The metrology verdict uses the class rms (machined 0.020, printed 0.050, organic 0.100, rough_scan 0.250). The 0.03 mm scan-noise target in the measurement spec is unchanged.
+- `fast-simplification` is a dependency. Deviation stays on the full scan.
+- `scripts/profile_x2b1941_207.bat` runs the organic impeller profile twice under the cap.
+
+Sign-off notes carried from the 15 Dec 2026 replan:
+
+1. Suspect the fillet ladder before the deviation passes. On x2b1941 the Stage 3 ladder took 35 min against 12 min for the classic fuse, on 129k faces. The existing fillets block has no per-chain seconds (58 chains, 0 applied, 5 reduced, 53 skipped, 0 timed out; 37 "no matching solid edge", 8 "radius not fitted", 8 "fillet would not build"). Attempts are capped at 12 s each over 4 scales, so that part is bounded at minutes. The unbounded parts were `detect_fillet_chains` on the full 1.31M-face mesh, and the edge matching behind the 37 skips. Those are timed now, including the STEP write.
+2. For 2.0.9 item 4, a segmentation speed-up must not throw away tooth faces. The 22% unassigned faces on PINION_A are probably helical flanks. PINION_A must still detect 33 teeth after the speed-up. "Segmentation keeps reprocessing them" stays a hypothesis.
+
 # MeshSolid 2.0.6
 
 Turned parts and scan merging. Opt-in. Not a release. `auto` does not switch to turned.

@@ -61,7 +61,9 @@ class Params:
     drop_faceless_rounds: int = 2      # build retries releasing small regions that got no trimmed face
     drop_faceless_area_frac: float = 0.01
     normalise: str = "report"    # "report": compute + store the scan->normalised 4x4 only; "apply": work axis-up/nose-up in mm, outputs mapped back to the scan frame
-    time_budget_s: float = 0.0   # wall-clock budget (0 = none): a watchdog process marks the report "timeout" with the stage and stops the run; stages with their own budgets scale to it
+    time_budget_s: float = 0.0   # wall-clock budget (0 = none): a watchdog process marks the report "timeout" with the stage and stops the run; stages with their own budgets scale to it. Cannot exceed run_cap_s.
+    run_cap_s: float = 5400.0     # absolute ceiling, default 90 min. Always wins over time_budget_s. Hitting it is end_reason time_cap, exit 6.
+    allow_approx: bool = False    # only then may a failed build write an _APPROX hull. It never passes.
     mesh_source: str | None = None   # scan | cad_export from CLI; else parts.csv. The classifier cannot set the gate.
     parts_csv: str | None = None
     balance_depth_cap_mm: float = 5.0
@@ -260,7 +262,8 @@ def _stage_cap(pr, frac, max_s):
     return min(max_s, max(30.0, frac * tb)) if tb > 0 else max_s
 
 
-END_REASONS = ("ok", "crashed", "cancelled", "timed_out", "rejected_by_gate")
+END_REASONS = ("ok", "crashed", "cancelled", "timed_out", "rejected_by_gate",
+               "time_cap", "builder_failed", "approx_hull", "gate_rejected")
 
 
 def _stage_deadline(pr, stage_name):
@@ -273,8 +276,27 @@ def _stage_deadline(pr, stage_name):
     return max(5.0, min(stage_cap, left - max(30.0, 0.2 * left)))
 
 
+def _warn_helical_teeth_when_gears_off(mesh, tol, rep):
+    """When the user turned gears off, say so if helical teeth are still on the mesh. Does not build them."""
+    try:
+        from . import gear as G
+        spec, info = G.analyse(mesh, tol, n_samples=40000)
+    except Exception as exc:  # noqa: BLE001
+        rep.setdefault("warnings", []).append(f"gear check with --gears off did not finish ({type(exc).__name__})")
+        return
+    hand = None
+    if spec is not None:
+        hand = getattr(spec, "hand", None)
+    if hand is None and isinstance(info, dict):
+        hand = info.get("hand")
+    if hand in ("left", "right", "helical"):
+        rep.setdefault("warnings", []).append(
+            "helical gear teeth are on this mesh, but --gears is off, so they were not built. "
+            "Use --gears auto to build them.")
+
+
 def _stamp_end_reason(rep):
-    """Every report ends as ok, crashed, cancelled, timed_out or rejected_by_gate."""
+    """Keep a known end reason. Unknown failures stay crashed."""
     cur = rep.get("end_reason")
     if cur in END_REASONS:
         return cur
@@ -348,9 +370,28 @@ def _stop_for_stage_budget(rep, pr, stage, report_path, t0):
 
 def _stage(rep, name):
     import sys
+    now = time.time()
+    prev = CURRENT.get("open_stage")
+    if prev:
+        slot = rep.setdefault("stage_times", {}).get(prev)
+        if isinstance(slot, dict) and slot.get("duration_s") is None:
+            slot["duration_s"] = round(now - float(CURRENT.get("open_stage_t") or now), 3)
+    t0 = CURRENT.get("t0") or 0
+    start_s = round(now - t0, 3) if t0 else 0.0
     rep["last_stage"] = name
-    rep.setdefault("stage_times", {})[name] = round(time.time() - CURRENT["t0"], 2) if CURRENT["t0"] else 0.0
-    print(f"[{rep['stage_times'][name]:8.1f}s] {name}", file=sys.stderr, flush=True)
+    rec = {"start_s": start_s, "duration_s": 0.0 if name == "done" else None}
+    rep.setdefault("stage_times", {})[name] = rec
+    CURRENT["open_stage"] = name
+    CURRENT["open_stage_t"] = now
+    print(f"[{start_s:8.1f}s] {name}", file=sys.stderr, flush=True)
+    cap = CURRENT.get("run_cap_s")
+    if cap and t0 and name != "done" and (now - t0) > float(cap):
+        from .errors import RunCapExceeded
+        rep["status"] = "timeout"
+        rep["end_reason"] = "time_cap"
+        rep["failure"] = f"run cap of {float(cap):g} s exceeded during stage '{name}'. No STEP written."
+        rep["step"] = None
+        raise RunCapExceeded(cap, name)
     if CURRENT.get("report_path"):
         from .heartbeat import set_stage
         set_stage(CURRENT["report_path"], name)
@@ -435,20 +476,36 @@ def run(input_path, out_step=None, report_path=None, params: Params | None = Non
 def _run_guarded(input_path, out_step, report_path, pr, deviation_ply, preview_png, measurements, watchdog):
     # NOTE: the time budget is wall clock (time.time() here, in budget.py and in the watchdog), so time the PC
     # spends asleep counts against it; keep_awake() above prevents that sleep on Windows.
-    wd = watchdog.start(pr.time_budget_s, report_path)
+    from .exitcodes import effective_run_cap
+    cap = effective_run_cap(getattr(pr, "run_cap_s", None))
+    budget = float(pr.time_budget_s or 0.0)
+    effective = cap if budget <= 0 else min(budget, cap)
+    CURRENT["run_cap_s"] = effective
+    wd = watchdog.start(effective, report_path)
     from . import heartbeat
     try:
         hb = heartbeat.start(report_path, getattr(pr, "stage_heartbeat_s", 5.0), time.time())
     except Exception:  # noqa: BLE001
         hb = None
     from . import budget
-    budget.set_deadline(time.time() + pr.time_budget_s if pr.time_budget_s and pr.time_budget_s > 0 else None)
+    budget.set_deadline(time.time() + effective)
     try:
         if pr.split_bodies:
             mb = _split_bodies(input_path)
             if mb is not None:
                 return _run_bodies(input_path, mb, out_step, report_path, pr, preview_png)
         return _run(input_path, out_step, report_path, pr, deviation_ply, preview_png, measurements)
+    except Exception as cap_exc:
+        from .errors import RunCapExceeded
+        if not isinstance(cap_exc, RunCapExceeded):
+            raise
+        rep = CURRENT.get("rep") or {"tool": "meshsolid", "stages": {}}
+        rep["status"] = "timeout"
+        rep["end_reason"] = "time_cap"
+        rep["failure"] = str(cap_exc) + ". No STEP written."
+        rep["step"] = None
+        _save_report(rep, report_path)
+        return rep, None, None, [], []
     finally:
         budget.set_deadline(None)
         heartbeat.stop(hb)
@@ -659,6 +716,8 @@ def _impeller_required_failure(rep, report_path, t0, mesh, why):
     """Part type = Impeller (impeller='on'): the run fails with the recogniser's reason instead of falling
     through to the general method (whose coaxial/freeform stages can take hours on a dense blade scan)."""
     rep["status"] = "failed"
+    if rep.get("end_reason") != "builder_failed":
+        rep["end_reason"] = "builder_failed" if "no crossing" in str(why) else rep.get("end_reason")
     rep["failure"] = f"Part type Impeller: the impeller recogniser could not build this part - {why}"
     rep.setdefault("warnings", []).append("Part type is Impeller, so the general method was not tried. "
                                           "Set Part type to Auto to let it try (slow on dense scans).")
@@ -962,7 +1021,11 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                 rep, shape = run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step, deviation_ply,
                                           preview_png, input_path, measurements, pr.notes, nb, pinfo)
             except Exception as ex:  # noqa: BLE001
+                from .errors import BuilderFailed
                 rep = rep_before
+                if isinstance(ex, BuilderFailed):
+                    rep["end_reason"] = "builder_failed"
+                    rep["failure_detail"] = {"stage": ex.stage, "builder": ex.builder, "reason": ex.reason}
                 _recogniser(rep, "impeller", "failed", ex, blades=nb,
                             fell_through_to="none (Part type Impeller)" if pr.impeller == "on" else "gear / screw / prismatic")
                 if pr.impeller == "on":
@@ -991,6 +1054,8 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     # rotor's helicoid flanks are then left out of segmentation (they are modelled by the sweep)
     _stage(rep, "gear_screw_detect")
     gear_spec = None
+    if pr.gears == "off":
+        _warn_helical_teeth_when_gears_off(mesh, tol, rep)
     if pr.gears != "off":
         from . import gear as G
         tg = time.time()
@@ -1538,7 +1603,8 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                                 class_rms=class_rms, class_p95=class_p95,
                                 rule=rep["deviation"]["acceptance"].get("basis") or "")
             rep["verdict"] = engine_verdict(dv, _ev, accepted,
-                                            "engine acceptance gate: " + rep["deviation"]["acceptance"]["basis"])
+                                            "engine acceptance gate: " + rep["deviation"]["acceptance"]["basis"],
+                                            accuracy=getattr(pr, "accuracy", None) or "machined")
             if isinstance(rep.get("verdict"), dict):
                 rep["verdict"]["plain"] = rep["deviation"]["acceptance"].get("summary")
         except Exception as _e:  # noqa: BLE001
@@ -1635,24 +1701,25 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     else:
         why = "; ".join(f"{a.get('method', 'local_trim')}: {a.get('reason')}" for a in attempts if not a.get("ok"))
         approx = None
-        if out_step and mesh is not None:
+        if getattr(pr, "allow_approx", False) and out_step and mesh is not None:
             try:
                 from .approx import write_approx
                 approx = write_approx(mesh, out_step)
             except Exception as exc:  # noqa: BLE001
                 rep["approx_error"] = f"{type(exc).__name__}: {exc}"
         if approx:
-            rep["status"] = "ok_approx"
-            rep["end_reason"] = "ok"
+            rep["status"] = "failed"
+            rep["end_reason"] = "approx_hull"
             rep["step"] = approx["path"]
             rep["approximate"] = approx
             rep["verdict"] = {"result": "LOW ACCURACY", "passed": False, "label": "LOW ACCURACY",
                               "rule": approx["warning"]}
-            rep["failure"] = None
-            rep.setdefault("warnings", []).append(
-                "LOW ACCURACY: builders failed, so an approximate hull was written. This is not a PASS.")
+            rep["failure"] = ("LOW ACCURACY: builders failed, so an approximate hull was written. "
+                              "This is not a PASS.")
+            rep.setdefault("warnings", []).append(rep["failure"])
         else:
-            rep["end_reason"] = "crashed"
+            rep["status"] = "failed"
+            rep["end_reason"] = "builder_failed"
             rep["failure"] = f"analytic solid construction failed ({why or (b.reason if b else '')}). No STEP written."
 
     _stage(rep, "preview")
