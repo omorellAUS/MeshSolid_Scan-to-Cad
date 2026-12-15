@@ -32,7 +32,7 @@ class Params:
     snap_angle_deg: float = 2.0
     accept_rms: float | None = None   # deviation acceptance: rms <= this (default from accuracy class)
     accept_p95: float | None = None   # p95 <= this (default from accuracy class)
-    accuracy: str | None = None       # machined | printed | organic | rough_scan; fixed limits in meshsolid.accuracy
+    accuracy: str | None = None       # None/""/auto: tightest class the measured gate meets; else a fixed class
     max_tools: int = 80          # cell-decomposition limit (fallback builder)
     # rotor balance cuts on the two end faces: "auto" = only for rotors that are not plain turned bodies
     # (bladed/toothed parts, which the revolve builder cannot build); a turned body such as a casing is
@@ -945,6 +945,10 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                     vd_rms = float(sc.get("rms", 1e9))
                     vd_p95 = float(sc.get("mesh_vertices_to_solid_p95", 1e9))
                     s2m_p95 = float(sc.get("solid_to_mesh_p95", 1e9))
+                    from .accuracy import apply_auto_selection
+                    accept_rms, accept_p95 = apply_auto_selection(
+                        rep, pr.accuracy, vd_rms, vd_p95, accept_rms, accept_p95,
+                        explicit_rms=pr.accept_rms, explicit_p95=pr.accept_p95, tol=tol)
                     lim_s2m = float(sc.get("solid_to_mesh_p95_limit", accept_p95))
                     accepted = (vd_rms <= accept_rms and vd_p95 <= accept_p95 and s2m_p95 <= lim_s2m)
                     loft_info["accepted"] = bool(accepted)
@@ -1033,8 +1037,13 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                     f"impeller recognition failed ({type(ex).__name__}: {ex}); continuing with the general method")
                 CURRENT.update(rep=rep, report_path=report_path, t0=t0)
             else:
-                _recogniser(rep, "impeller", "ok" if rep.get("status") == "ok" else "built, gate failed",
-                            blades=nb)
+                _rec_status = "ok" if rep.get("status") == "ok" else "built, gate failed"
+                _rec_kw = {"blades": nb}
+                if _rec_status != "ok":
+                    _why = rep.get("failure") or rep.get("end_reason")
+                    if _why:
+                        _rec_kw["reason"] = _why
+                _recogniser(rep, "impeller", _rec_status, **_rec_kw)
                 rep["seconds"] = time.time() - t0
                 _stage(rep, "done")
                 if report_path:
@@ -1536,6 +1545,10 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         use_cov = cov is not None and cov["covered_frac"] >= 0.85 and "solid_to_mesh_scanned" in dev
         if use_cov:
             s2m = dev["solid_to_mesh_scanned"]
+        from .accuracy import apply_auto_selection
+        accept_rms, accept_p95 = apply_auto_selection(
+            rep, pr.accuracy, vd.get("rms"), vd.get("p95"), accept_rms, accept_p95,
+            explicit_rms=pr.accept_rms, explicit_p95=pr.accept_p95, tol=tol)
         lim_s2m = accept_p95 + sag95
         class_rms, class_p95 = float(accept_rms), float(accept_p95)
         accepted = vd["rms"] <= accept_rms and vd["p95"] <= accept_p95 and s2m["p95"] <= lim_s2m
@@ -1603,7 +1616,8 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                                 rule=rep["deviation"]["acceptance"].get("basis") or "")
             rep["verdict"] = engine_verdict(dv, _ev, accepted,
                                             "engine acceptance gate: " + rep["deviation"]["acceptance"]["basis"],
-                                            accuracy=getattr(pr, "accuracy", None) or "machined")
+                                            accuracy=((rep.get("accuracy") or {}).get("class")
+                                                      or getattr(pr, "accuracy", None) or "machined"))
             if isinstance(rep.get("verdict"), dict):
                 rep["verdict"]["plain"] = rep["deviation"]["acceptance"].get("summary")
         except Exception as _e:  # noqa: BLE001

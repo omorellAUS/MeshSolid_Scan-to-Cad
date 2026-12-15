@@ -218,6 +218,13 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
     dev, _, dv, face_dev, solid_mesh = deviation(mesh, shape, labels, lin=0.01, ang=0.5, exclude_faces=exf)
     rep["deviation"] = dev
     vd = dev.get("mesh_vertices_to_solid_excl", dev["mesh_vertices_to_solid"])
+    from .accuracy import apply_auto_selection
+    accept_rms, accept_p95 = apply_auto_selection(
+        rep, getattr(pr, "accuracy", None), vd.get("rms"), vd.get("p95"),
+        accept_rms, accept_p95,
+        explicit_rms=getattr(pr, "accept_rms", None),
+        explicit_p95=getattr(pr, "accept_p95", None),
+        tol=tol)
     class_rms, class_p95 = float(accept_rms), float(accept_p95)
     gate_basis = f"fixed class limit rms<={class_rms:.4f} mm, p95<={class_p95:.4f} mm"
     if pr.accept_rms is None and pr.accept_p95 is None:
@@ -275,7 +282,8 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
                             class_rms=class_rms, class_p95=class_p95, rule=gate_basis)
         rep["verdict"] = engine_verdict(dv, _ev, accepted, "engine acceptance gate: " + rep["deviation"]["acceptance"]["basis"]
                                         + f" ({gate_basis})",
-                                        accuracy=getattr(pr, "accuracy", None) or "machined")
+                                        accuracy=((rep.get("accuracy") or {}).get("class")
+                                                  or getattr(pr, "accuracy", None) or "machined"))
         if isinstance(rep.get("verdict"), dict):
             rep["verdict"]["plain"] = rep["deviation"]["acceptance"].get("summary")
     except Exception as _e:  # noqa: BLE001

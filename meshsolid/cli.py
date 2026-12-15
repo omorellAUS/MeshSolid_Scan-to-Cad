@@ -4,8 +4,6 @@ import os
 import sys
 from pathlib import Path
 
-from .pipeline import Params, run
-
 
 def _install_timeout_report():
     """On SIGTERM (user cancel / external timeout), write a partial report and exit 124.
@@ -114,6 +112,22 @@ def format_build_line(rep) -> str:
             f"faces={b.get('n_faces')} volume={float(volume):.3f} (mesh {rep.get('mesh', {}).get('volume')})")
 
 
+class _AccuracyChoices(tuple):
+    """The four fixed classes, plus ``auto``.
+
+    Iteration stays the four classes (the existing CLI contract). ``auto`` is
+    accepted by membership: the measured gate then picks the tightest class.
+    """
+
+    def __contains__(self, item):
+        if isinstance(item, str) and item.strip().lower().replace(" ", "_") == "auto":
+            return True
+        return tuple.__contains__(self, item)
+
+
+_ACCURACY_CHOICES = _AccuracyChoices(("machined", "printed", "organic", "rough_scan"))
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="python -m meshsolid",
                                  description="Mesh (STL/OBJ) -> analytic B-rep solid (STEP) for prismatic parts")
@@ -126,10 +140,13 @@ def build_parser():
     ap.add_argument("--deviation-ply", help="write colour-mapped deviation PLY")
     ap.add_argument("--preview", help="write preview PNG (input | solid | deviation)")
     ap.add_argument("--tol", type=float, default=None, help="fit tolerance mm (default: auto from noise estimate)")
-    ap.add_argument("--accuracy", choices=["machined", "printed", "organic", "rough_scan"], default=None,
+    ap.add_argument("--accuracy", choices=_ACCURACY_CHOICES, default=None,
                     help="fixed deviation gate class (provisional 2.0.2 constants, not recomputed from the mesh): "
-                         "machined=0.020/0.040 mm (default; the auto 0.009 mm machined limit is retired), "
-                         "printed=0.050/0.100 mm, organic=0.100/0.200 mm, rough_scan=0.250/0.500 mm. "
+                         "machined=0.020/0.040 mm (the auto 0.009 mm machined limit is retired), "
+                         "printed=0.050/0.100 mm, organic=0.100/0.200 mm, "
+                         "rough_scan=0.250/0.500 mm. "
+                         "auto, or omitting the flag, picks the tightest of those four whose rms and p95 "
+                         "the measured gate meets. "
                          "A class miss is rejected. Blade-scatter cannot override it. "
                          "The mesh classifier does not set or tighten this gate.")
     ap.add_argument("--mesh-source", choices=["scan", "cad_export"], default=None,
@@ -226,6 +243,8 @@ def main(argv=None):
     for m in a.measure:
         k, v = m.split("=")
         meas[k] = float(v)
+    # The parser must stay importable without the CAD kernel. The run loads it.
+    from .pipeline import Params, run
     p = Params(tol=a.tol, sharp_deg=a.sharp_deg, round_tol=a.round_tol, do_round=not a.no_round, max_tools=a.max_tools, builder=a.builder, split_bodies=not a.no_split_bodies,
                backface_ring=bool(a.backface_ring) or a.backface_ring_mm is not None,
                backface_ring_mm=a.backface_ring_mm,
