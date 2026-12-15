@@ -19,9 +19,6 @@ class RepairReport:
     holes_filled: int = 0
     holes_left_open: int = 0
     non_manifold_edges: int = 0
-    non_manifold_locations: list = field(default_factory=list)
-    non_manifold_repaired: int = 0
-    non_manifold_repaired_locations: list = field(default_factory=list)
     watertight: bool = False
     winding_consistent: bool = False
     flipped_inside_out: bool = False
@@ -171,67 +168,6 @@ def _remove_seam_walls(v, f):
     return f, 0
 
 
-def _edge_table(f):
-    e = np.sort(np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
-    uniq, inv, cnt = np.unique(e, axis=0, return_inverse=True, return_counts=True)
-    return uniq, cnt
-
-
-def non_manifold_locations(v, f, limit=50):
-    """Edges used by more than two faces: count is the length, each item has the midpoint and the face count."""
-    if len(f) == 0:
-        return []
-    uniq, cnt = _edge_table(f)
-    bad = np.flatnonzero(cnt > 2)
-    locs = []
-    for i in bad[:limit]:
-        a, b = int(uniq[i, 0]), int(uniq[i, 1])
-        mid = ((v[a] + v[b]) * 0.5).round(4).tolist()
-        locs.append({"vertices": [a, b], "midpoint_mm": mid, "face_count": int(cnt[i])})
-    return locs
-
-
-def _repair_triple_edges(v, f):
-    """Drop the smallest face on each edge that has exactly three faces, when that makes the edge manifold.
-
-    Returns (faces, repaired_count, locations) or None when nothing was repaired.
-    """
-    if len(f) == 0:
-        return None
-    uniq, cnt = _edge_table(f)
-    triples = np.flatnonzero(cnt == 3)
-    if len(triples) == 0:
-        return None
-    area = 0.5 * np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1)
-    drop = np.zeros(len(f), bool)
-    locs = []
-    pairs = np.stack([
-        np.sort(f[:, [0, 1]], axis=1),
-        np.sort(f[:, [1, 2]], axis=1),
-        np.sort(f[:, [2, 0]], axis=1),
-    ], axis=1)
-    for i in triples:
-        key = uniq[i]
-        use = np.any(np.all(pairs == key, axis=2), axis=1)
-        idx = np.flatnonzero(use)
-        if len(idx) != 3:
-            continue
-        victim = int(idx[np.argmin(area[idx])])
-        drop[victim] = True
-        a, b = int(key[0]), int(key[1])
-        locs.append({"vertices": [a, b], "midpoint_mm": ((v[a] + v[b]) * 0.5).round(4).tolist(),
-                     "face_count": 3, "repaired": True})
-    if not drop.any():
-        return None
-    g = f[~drop]
-    if len(g) < 1:
-        return None
-    _u2, c2 = _edge_table(g)
-    if (c2 > 2).sum() >= (cnt > 2).sum():
-        return None
-    return g, int(len(locs)), locs
-
-
 def repair_mesh(vertices, faces, merge_tol: float = 1e-6, max_hole_edges: int = 32):
     rep = RepairReport(input_vertices=len(vertices), input_faces=len(faces))
     v = np.asarray(vertices, dtype=float)
@@ -269,14 +205,8 @@ def repair_mesh(vertices, faces, merge_tol: float = 1e-6, max_hole_edges: int = 
     f, nwall = _remove_seam_walls(v, f)
     rep.removed_internal_walls += nwall
     # holes
-    repaired = _repair_triple_edges(v, f)
-    if repaired is not None:
-        f, n_fixed, fixed_locs = repaired
-        rep.non_manifold_repaired = n_fixed
-        rep.non_manifold_repaired_locations = fixed_locs
     loops, nm = _boundary_loops(f)
     rep.non_manifold_edges = nm
-    rep.non_manifold_locations = non_manifold_locations(v, f)
     rep.holes_found = len(loops)
     new = []
     for loop in loops:
@@ -302,9 +232,6 @@ def repair_mesh(vertices, faces, merge_tol: float = 1e-6, max_hole_edges: int = 
         m.invert()
         rep.flipped_inside_out = True
     rep.watertight = bool(m.is_watertight)
-    if rep.non_manifold_repaired:
-        rep.notes.append(f"repaired {rep.non_manifold_repaired} non-manifold edges "
-                         f"at {rep.non_manifold_repaired_locations[:8]}")
     if nm:
-        rep.notes.append(f"{nm} non-manifold edges (>2 faces) at {rep.non_manifold_locations[:8]}")
+        rep.notes.append(f"{nm} non-manifold edges (>2 faces) - not repaired")
     return m, rep

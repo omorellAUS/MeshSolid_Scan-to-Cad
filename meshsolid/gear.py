@@ -737,41 +737,6 @@ def zones(P, g, band=None):
     return {"gear": gear, "mid_flank": mid, "tip_edge_rounding": tipz, "root": root}
 
 
-def helical_teeth_warning(spec):
-    """Warning text when a helical gear was seen but --gears is off. Spur teeth are not warned."""
-    if spec is None:
-        return None
-    hand = getattr(spec, "hand", None)
-    if hand not in ("left", "right"):
-        return None
-    teeth = getattr(spec, "teeth", None)
-    return (f"helical teeth detected ({teeth} teeth, {hand} hand) but --gears is off; "
-            f"rerun with --gears auto")
-
-
-def probe_helical(mesh, tol, n_samples=8000, seed=0, min_teeth=6):
-    """Tooth probe for the --gears off warning. Does not fit an involute or build a solid."""
-    import trimesh
-    n = int(min(n_samples, max(len(mesh.faces) * 4, 64)))
-    P, fi = trimesh.sample.sample_surface(mesh, n, seed=seed)
-    P = np.asarray(P)
-    Nn = np.asarray(mesh.face_normals)[fi]
-    c = P.mean(0)
-    _, V = np.linalg.eigh(np.cov((P - c).T))
-    info = {}
-    best = None
-    for u0 in V.T[::-1]:
-        a0, u = refine_axis(P, c, u0)
-        g = detect_gear(P, Nn, a0, u, min_teeth=min_teeth, tol=tol)
-        if g is not None:
-            best = g
-            break
-    if best is None:
-        info["reason"] = "no N-fold periodic zone"
-        return None, info
-    return best, info
-
-
 def to_json(g):
     sn = dict(g.snapped); sn.pop("alternatives", None)
     alts = (g.snapped.get("alternatives") or [])[:4]

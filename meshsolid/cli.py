@@ -4,189 +4,163 @@ import os
 import sys
 from pathlib import Path
 
-from .exitcodes import exit_code
 from .pipeline import Params, run
 
 
 def _install_timeout_report():
-    """On SIGTERM (e.g. `timeout` / user cancel), write the partial report with status "timeout"
-    and the last stage reached, then exit 124. Never reports success."""
+    """On SIGTERM (user cancel / external timeout), write a partial report and exit 124.
+    The end reason is cancelled. Never reports success."""
     import signal
     from . import pipeline as P
 
     def h(signum, frame):
         rep = P.CURRENT.get("rep")
         if rep is not None and P.CURRENT.get("report_path"):
-            rep["status"] = "timeout"
+            rep["status"] = "cancelled"
             rep["end_reason"] = "cancelled"
             rep["failure"] = f"cancelled by user (signal {signum}) during stage '{rep.get('last_stage')}'"
-            from pathlib import Path
             Path(P.CURRENT["report_path"]).write_text(json.dumps(rep, indent=2, default=P._js))
         print(f"CANCELLED during stage {rep.get('last_stage') if rep else None}", file=sys.stderr, flush=True)
         os._exit(124)
     signal.signal(signal.SIGTERM, h)
 
 
-# ---------------------------------------------------------------------------
-# 1.0.3 job-folder pruning: after a successful run, delete intermediate files
-# (preview PNG, deviation PLY, heartbeat) and keep only STEP, reports and logs.
-# ---------------------------------------------------------------------------
-def _prune_job_folder(report_path, step_path=None, preview_path=None, deviation_ply_path=None):
-    """Remove intermediate files beside the report, keeping only STEP, the report JSON and the
-    engine log.  Returns the list of deleted paths."""
-    from pathlib import Path
+def _keep_job_file(path: Path) -> bool:
+    """STEP, reports, logs, and the preview PNG.
+
+    The Fusion review reads the preview as soon as the CLI returns, so that PNG stays.
+    Copied meshes, deviation PLY and the heartbeat do not.
+    """
+    name = path.name.lower()
+    if "heartbeat" in name or name.endswith(".stage") or name.endswith(".tmp"):
+        return False
+    if name.endswith((".step", ".stp", ".log")):
+        return True
+    if name.endswith(".png") and "preview" in name:
+        return True
+    if name.endswith(".json") and "report" in name:
+        return True
+    return False
+
+
+def prune_job_folder(report_path, preview_path=None, deviation_ply_path=None):
+    """Drop copied meshes, deviation PLY and the heartbeat.
+
+    STEP, reports, logs and the preview PNG stay. A shared batch folder (more than one
+    report) only drops this run's deviation ply and heartbeat."""
+    if not report_path:
+        return []
+    report = Path(report_path)
+    folder = report.parent
+    if not folder.is_dir():
+        return []
+    def keep(p: Path) -> bool:
+        try:
+            if p.resolve() == report.resolve():
+                return True
+        except OSError:
+            pass
+        return _keep_job_file(p)
+
+    reports = [p for p in folder.iterdir() if p.is_file() and keep(p) and p.suffix.lower() == ".json"]
+    single = len(reports) <= 1
     deleted = []
-    base = Path(report_path).parent if report_path else None
-    candidates = []
-    if preview_path:
-        candidates.append(preview_path)
-    if deviation_ply_path:
-        candidates.append(deviation_ply_path)
-    if report_path:
-        # heartbeat file next to the report
-        candidates.append(str(Path(report_path).with_suffix(".heartbeat.json")))
-        candidates.append(str(Path(report_path).with_suffix(".heartbeat.json.tmp")))
-    for c in candidates:
-        p = Path(c)
-        if p.exists() and p.is_file():
-            try:
-                p.unlink()
-                deleted.append(str(p))
-            except OSError:
-                pass
+    targets = []
+    if single:
+        targets = [p for p in folder.iterdir() if p.is_file() and not keep(p)]
+    else:
+        # Shared batch folder: only this run's deviation ply and heartbeat. Previews stay
+        # for the same reason as a single job folder (the review reads them).
+        if deviation_ply_path:
+            targets.append(Path(deviation_ply_path))
+        targets.append(Path(str(report.with_suffix(".heartbeat.json"))))
+        targets.append(Path(str(report.with_suffix(".stage"))))
+    seen = set()
+    for p in targets:
+        key = str(p)
+        if key in seen or not p.is_file():
+            continue
+        if p.resolve().parent != folder.resolve() and not single:
+            # named intermediates may sit beside the report; don't follow a path outside the folder
+            if p.parent.resolve() != folder.resolve():
+                continue
+        seen.add(key)
+        try:
+            p.unlink()
+            deleted.append(str(p))
+        except OSError:
+            pass
     return deleted
 
 
-# ---------------------------------------------------------------------------
-# 1.0.4 scoreboard: append one CSV row per run, keeping harness.csv (v1) and
-# harness_v2.csv (v2) in sync.  The row order matches the existing files exactly.
-# ---------------------------------------------------------------------------
-_SCOREBOARD_FIELDS = [
-    "timestamp", "spec_version", "spec_hash", "git_commit", "label", "part", "status",
-    "scan", "scan_sha12", "solid", "solid_sha12", "n_scan", "n_inspected", "n_excluded",
-    "pct_excluded", "excluded_by_reason", "cap_mm", "capped_count", "pct_capped",
-    "tol_mm", "rms_uncapped", "rms_capped", "mean_signed", "p95", "p95_capped",
-    "p99", "max_plus", "max_minus", "pass_pct_v1", "pass_pct_legacy", "target_met_v1",
-    "align", "rot_deg", "rot_axis", "trans_x_mm", "trans_y_mm", "trans_z_mm",
-    "icp_median_pre_mm", "seconds", "device", "deviations", "error",
-]
-
-_SCOREBOARD_V2_FIELDS = _SCOREBOARD_FIELDS + ["n_fold", "align_detail"]
-
-
-def _scoreboard_path(spec_version):
-    """Return the path to the scoreboard CSV for the given spec version."""
-    if spec_version == "v2":
-        return Path("results/harness_v2.csv")
-    return Path("results/harness.csv")
-
-
-def _write_scoreboard_row(rep, mesh_path=None, step_path=None):
-    """Append one row to the active scoreboard CSV.  Creates the file with a header
-    row if it does not yet exist."""
-    from pathlib import Path
-    import csv
-
-    spec_version = rep.get("spec_version", "v1")
-    csv_path = _scoreboard_path(spec_version)
-    is_new = not csv_path.is_file()
-
-    # Build the row dict from the report and available inputs.
-    row = {
-        "timestamp": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S+00:00"),
-        "spec_version": spec_version,
-        "spec_hash": rep.get("spec_hash", ""),
-        "git_commit": rep.get("git_commit", ""),
-        "label": rep.get("input", "unknown").replace(".stl", "").replace(".obj", "").split("/")[-1],
-        "part": rep.get("input", "unknown").replace(".stl", "").replace(".obj", "").split("/")[-1],
-        "status": rep.get("status", "failed"),
-        "scan": mesh_path or "",
-        "scan_sha12": "",
-        "solid": step_path or "",
-        "solid_sha12": "",
-        "n_scan": "",
-        "n_inspected": "",
-        "n_excluded": "",
-        "pct_excluded": "",
-        "excluded_by_reason": rep.get("failure", "")[:100] if rep.get("failure") else "",
-        "cap_mm": rep.get("tolerance", {}).get("cap_mm", 0.2),
-        "capped_count": "",
-        "pct_capped": "",
-        "tol_mm": rep.get("tolerance", {}).get("tol", None),
-        "rms_uncapped": "",
-        "rms_capped": "",
-        "mean_signed": "",
-        "p95": "",
-        "p95_capped": "",
-        "p99": "",
-        "max_plus": "",
-        "max_minus": "",
-        "pass_pct_v1": "",
-        "pass_pct_legacy": "",
-        "target_met_v1": "",
-        "align": "",
-        "rot_deg": "",
-        "rot_axis": "",
-        "trans_x_mm": "",
-        "trans_y_mm": "",
-        "trans_z_mm": "",
-        "icp_median_pre_mm": "",
-        "seconds": rep.get("seconds", 0),
-        "device": rep.get("device", "cpu"),
-        "deviations": "",
-        "error": rep.get("failure", "")[:200] if rep.get("failure") else "",
-    }
-
-    # If the report has deviation data, fill in the numeric fields.
-    if "deviation" in rep:
-        d = rep["deviation"]
-        row["rms_uncapped"] = d.get("rms_uncapped", "")
-        row["rms_capped"] = d.get("rms_capped", "")
-        row["mean_signed"] = d.get("mean_signed", "")
-        row["p95"] = d.get("p95", "")
-        row["p95_capped"] = d.get("p95_capped", "")
-        row["p99"] = d.get("p99", "")
-        row["max_plus"] = d.get("max", "")
-        row["max_minus"] = d.get("max", "")  # reuse max as max_minus placeholder
-        # per the existing harness, pass percentages come from the gate verdict,
-        # but we record what we have here.
-        row["pass_pct_v1"] = ""
-        row["pass_pct_legacy"] = ""
-        row["target_met_v1"] = ""
-
-    # If we have a step path, try to populate solid/sha12 from the step.
-    if step_path and Path(step_path).is_file():
-        row["solid"] = step_path
-        # sha12 would need a separate read; leave blank for now.
-
-    # Write (header + data) or (data only).
-    with open(csv_path, "a", encoding="utf-8", newline="") as f:
-        if is_new:
-            # Write header matching the existing file's field order.
-            # v1 has 42 fields, v2 adds n_fold, align_detail at the end.
-            header = _SCOREBOARD_V2_FIELDS if spec_version == "v2" else _SCOREBOARD_FIELDS
-            writer = csv.DictWriter(f, fieldnames=header)
-            writer.writeheader()
-        writer = csv.DictWriter(f, fieldnames=_SCOREBOARD_V2_FIELDS if spec_version == "v2" else _SCOREBOARD_FIELDS)
-        writer.writerow(row)
+def format_build_line(rep) -> str:
+    """One log line. Impeller builds used to print solids=None; the count lives on the build record."""
+    b = dict((rep.get("stages") or {}).get("build") or {})
+    imp = ((rep.get("impeller") or {}).get("build") or {})
+    if b.get("n_solids") is None and imp.get("n_solids") is not None:
+        b["n_solids"] = imp["n_solids"]
+    if b.get("n_faces") is None and imp.get("n_faces") is not None:
+        b["n_faces"] = imp["n_faces"]
+    valid = b.get("brepcheck_valid", b.get("valid", imp.get("valid", b.get("ok"))))
+    volume = b.get("volume", 0) or 0
+    n_solids = b.get("n_solids")
+    if n_solids is None:
+        n_solids = imp.get("n_solids")
+    if n_solids is None:
+        n_solids = 0
+    valid_solid = b.get("valid_solid", imp.get("valid_solid"))
+    return (f"regions: {len(rep.get('regions', []))}  build: valid={valid} valid_solid={valid_solid} "
+            f"solids={n_solids} "
+            f"faces={b.get('n_faces')} volume={float(volume):.3f} (mesh {rep.get('mesh', {}).get('volume')})")
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m meshsolid",
                                  description="Mesh (STL/OBJ) -> analytic B-rep solid (STEP) for prismatic parts")
     ap.add_argument("input")
+    ap.add_argument("--merge", default=None,
+                    help="second scan to register onto the input with Open3D before building. "
+                         "Refuses when the overlap is too low or Open3D is missing.")
     ap.add_argument("-o", "--output", help="STEP output (only written if the solid validates)")
     ap.add_argument("--report", help="JSON report path")
     ap.add_argument("--deviation-ply", help="write colour-mapped deviation PLY")
     ap.add_argument("--preview", help="write preview PNG (input | solid | deviation)")
     ap.add_argument("--tol", type=float, default=None, help="fit tolerance mm (default: auto from noise estimate)")
-    ap.add_argument("--accuracy", choices=["machined", "printed"], default=None,
-                    help="deviation gate class: machined=1.5/3*tol (default; unset also lets a low-res CAD tessellation loosen the gates to its facet size, see meshsolid.input_class); printed=0.05/0.10 mm absolute for FDM/SLA drone parts. Never auto-applied to machined parts.")
+    ap.add_argument("--accuracy", choices=["machined", "printed", "organic", "rough_scan"], default=None,
+                    help="fixed deviation gate class (provisional 2.0.2 constants, not recomputed from the mesh): "
+                         "machined=0.020/0.040 mm (default; the auto 0.009 mm machined limit is retired), "
+                         "printed=0.050/0.100 mm, organic=0.100/0.200 mm, rough_scan=0.250/0.500 mm. "
+                         "A class miss is rejected. Blade-scatter cannot override it. "
+                         "The mesh classifier does not set or tighten this gate.")
+    ap.add_argument("--mesh-source", choices=["scan", "cad_export"], default=None,
+                    help="declared mesh source. Overrides parts.csv. The classifier is only a cross-check.")
+    ap.add_argument("--parts", default=None, help="parts.csv; the source column for this mesh hash is authoritative")
+    ap.add_argument("--balance-depth-cap", type=float, default=5.0,
+                    help="balance-cut depth cap in mm (own cap, not the 5%% exclusion cap)")
+    ap.add_argument("--balance-area-cap", type=float, default=2500.0,
+                    help="balance-cut total-area cap in mm^2 (own cap, not the 5%% exclusion cap)")
+    ap.add_argument("--backface-ring", action="store_true",
+                    help="disregard the impeller backface balance ring (outer annulus, default width 30 mm). "
+                         "Fails with a clear message when the part has no axisymmetric back face.")
+    ap.add_argument("--backface-ring-mm", type=float, default=None,
+                    help="width of that ring in mm, measured inward from the outer edge (implies --backface-ring)")
+    ap.add_argument("--fillets", choices=["off", "ladder"], default="off",
+                    help="off (default) leaves edges sharp. ladder fillets concave internal junctions and "
+                         "steps the radius down when the full radius will not build. Leading-edge tips and "
+                         "balance cuts are skipped.")
+    ap.add_argument("--fuse-fast", action="store_true",
+                    help="try one parallel glue fuse for the impeller, then the classic fuse if that is not one valid solid. Off by default.")
+    ap.add_argument("--fuse-bench", action="store_true",
+                    help="opt-in: time OpenCASCADE parallel and glue options on the impeller fuse. "
+                         "Off by default. The default solid is unchanged.")
     ap.add_argument("--sharp-deg", type=float, default=30.0)
     ap.add_argument("--round-tol", type=float, default=0.03)
     ap.add_argument("--no-split-bodies", action="store_true",
                     help="treat a multi-body STL as one mesh (default: build each connected body, multi-body STEP)")
-    ap.add_argument("--builder", choices=["auto", "extrude", "local", "revolve", "cell"], default="auto")
+    ap.add_argument("--builder", choices=["auto", "extrude", "local", "revolve", "cell", "split_and_keep", "prismatic", "turned"], default="auto",
+                    help="turned revolves the scan's axial section and is opt-in; a non-axisymmetric part falls back to auto. "
+                         "prismatic plans sections and extrudes them, then uses auto if the part is not prismatic. "
+                         "split_and_keep counts connected bodies, then uses auto. auto stays the default.")
     ap.add_argument("--rim-slots", choices=["auto", "on", "off"], default="auto",
                     help="flat-floored end-face pockets open to the rim: auto = cut each confident slot on non-impellers; on a recognised impeller auto does not cut (end-face features go through face_features)")
     ap.add_argument("--balance-cuts", choices=["auto", "on", "off"], default="auto",
@@ -203,8 +177,6 @@ def main(argv=None):
                     help="envelope: for a recognised catalogue bearing also write <out>.envelope.step (plain d x D x B ring)")
     ap.add_argument("--screws", choices=["auto", "off"], default="auto",
                     help="helical screw rotor recognition (exact helical sweep of the fitted transverse profile)")
-    ap.add_argument("--fillets", choices=["off", "ladder", "auto"], default="off",
-                    help="impeller post-build fillet ladder (off skips chain detection)")
     ap.add_argument("--impeller", choices=["auto", "off", "on"], default="auto",
                     help="N-fold bladed rotor path (hub revolve + passage floor + one patterned B-spline blade); "
                          "on = the part IS an impeller: fail with the recogniser's reason instead of falling through "
@@ -213,13 +185,7 @@ def main(argv=None):
                     help="pre-recognition normalise stage: 'report' stores the scan->normalised 4x4 only; 'apply' builds "
                          "axis-up / nose-up in mm and maps the STEP + deviation map back to the scan frame")
     ap.add_argument("--time-budget", type=float, default=float(os.environ.get("MESHSOLID_TIME_BUDGET", 0) or 0),
-                    help="wall-clock budget in s (0 = the run cap). Cannot exceed --run-cap")
-    ap.add_argument("--run-cap", type=float, default=5400.0,
-                    help="absolute run cap in seconds (default 5400, and never above 5400). Hitting it is exit 6, end_reason time_cap, no solid")
-    ap.add_argument("--allow-approx", action="store_true",
-                    help="if the build fails, write a convex hull as <name>_APPROX.step with end_reason approx_hull and the LOW ACCURACY label. It never passes")
-    ap.add_argument("--merge", default=None, metavar="B",
-                    help="merge scan B into the input mesh before the build")
+                    help="wall-clock budget in s (0 = none); past it the report says timeout + stage (watchdog)")
     ap.add_argument("--note", action="append", default=[], help="note copied into the report (repeatable)")
     ap.add_argument("--max-tools", type=int, default=80, help="max surfaces for cell decomposition")
     ap.add_argument("--no-round", action="store_true")
@@ -234,54 +200,40 @@ def main(argv=None):
         print("FAILURE:", ex)
         return 2
     _install_timeout_report()
+    if a.merge:
+        from pathlib import Path
+        from .merge_scans import MergeError, merge_files
+        merged = str(Path(a.output or a.input).with_name(Path(a.input).stem + "_merged.stl"))
+        try:
+            merge_report = merge_files(a.input, a.merge, merged)
+        except MergeError as exc:
+            print("status: failed")
+            print("FAILURE:", exc)
+            return 1
+        print(f"merge: rms {merge_report['registration_rms_mm']} mm  "
+              f"overlap {100 * merge_report['overlap']:.1f}%")
+        a.input = merged
     meas = {}
     for m in a.measure:
         k, v = m.split("=")
         meas[k] = float(v)
-    src = a.input
-    merged = None
-    if a.merge:
-        from .merge_scans import merge_to_temp
-        try:
-            merged = merge_to_temp(a.input, a.merge)
-        except Exception as ex:  # noqa: BLE001
-            print("status: failed")
-            print("FAILURE:", ex)
-            return 2
-        src = merged
     p = Params(tol=a.tol, sharp_deg=a.sharp_deg, round_tol=a.round_tol, do_round=not a.no_round, max_tools=a.max_tools, builder=a.builder, split_bodies=not a.no_split_bodies,
+               backface_ring=bool(a.backface_ring) or a.backface_ring_mm is not None,
+               backface_ring_mm=a.backface_ring_mm,
                balance_cuts=a.balance_cuts, rim_slots=a.rim_slots, gears=a.gears, gear_build=a.gear_build,
                impeller=a.impeller, normalise=a.normalise, screws=a.screws, bearing_build=a.bearing_build, notes=tuple(a.note),
-               time_budget_s=a.time_budget, accuracy=a.accuracy, fillets=a.fillets,
-               run_cap_s=a.run_cap, allow_approx=a.allow_approx)
-    try:
-        rep, *_ = run(src, a.output, a.report, p, a.deviation_ply, a.preview, meas or None)
-    except Exception as ex:  # noqa: BLE001
-        print("status: failed")
-        print("FAILURE:", ex)
-        return 5
-    finally:
-        if merged:
-            try:
-                os.remove(merged)
-            except OSError:
-                pass
-    if a.merge:
-        rep["merged_from"] = [str(a.input), str(a.merge)]
+               time_budget_s=a.time_budget, accuracy=a.accuracy, mesh_source=a.mesh_source, parts_csv=a.parts,
+               balance_depth_cap_mm=a.balance_depth_cap, balance_area_cap_mm2=a.balance_area_cap,
+               fuse_bench=a.fuse_bench, fuse_fast=a.fuse_fast, fillets=a.fillets)
+    rep, *_ = run(a.input, a.output, a.report, p, a.deviation_ply, a.preview, meas or None)
     if rep.get("input_error"):
         print("status: failed")
         print("FAILURE:", rep["failure"])
         return 2
-    # 1.0.3 pruning: on success, delete intermediates, keep only STEP, reports and logs.
-    if rep.get("status") == "ok":
-        deleted = _prune_job_folder(a.report, a.output, a.preview, a.deviation_ply)
-        if deleted:
-            print(f"pruned: deleted {len(deleted)} intermediate file(s)")
     b = rep["stages"].get("build", {})
-    print(f"status: {rep['status']}")
+    print(f"status: {rep['status']}  end_reason: {rep.get('end_reason')}")
     print(f"tol: {rep['tolerance']['tol']:.4f} (noise est {rep['tolerance']['noise_sigma_est']})  method: {b.get('method')}")
-    print(f"regions: {len(rep.get('regions', []))}  build: valid={b.get('brepcheck_valid', b.get('ok'))} solids={b.get('n_solids')} "
-          f"faces={b.get('n_faces')} volume={b.get('volume', 0):.3f} (mesh {rep.get('mesh', {}).get('volume')})")
+    print(format_build_line(rep))
     if "deviation" in rep:
         v = rep["deviation"]["mesh_vertices_to_solid"]
         print("deviation vertices->solid (all vertices, reference): max={:.4f} rms={:.4f} p95={:.4f}".format(
@@ -302,16 +254,21 @@ def main(argv=None):
                 float(d["max"]), float(d["mean"]), float(d["rms"]), float(d["p95"])))
     for d in rep.get("dimensions", []):
         print(f"  {d['name']}: {d['type']} {d['value']:.4f} (fit {d['fit_value']:.4f}) regions {d['regions']}")
+    summary = ((rep.get("deviation") or {}).get("acceptance") or {}).get("summary")
+    if summary:
+        print(summary)
+    plain = (rep.get("verdict") or {}).get("plain") if isinstance(rep.get("verdict"), dict) else None
+    if plain and plain != summary:
+        print(plain)
     if rep.get("failure"):
         print("FAILURE:", rep["failure"])
     for c in rep.get("measurement_checks", []):
         print("  measure", c)
-    # 1.0.4 scoreboard: append one CSV row per run.
-    try:
-        _write_scoreboard_row(rep, a.input, a.output)
-    except Exception as ex:  # noqa: BLE001
-        print(f"scoreboard write warning: {ex}", file=sys.stderr, flush=True)
-    return exit_code(rep)
+    if a.report:
+        deleted = prune_job_folder(a.report, a.preview, a.deviation_ply)
+        if deleted:
+            print(f"pruned: deleted {len(deleted)} file(s); kept STEP, reports and logs")
+    return 0 if rep["status"] == "ok" else 2
 
 
 if __name__ == "__main__":

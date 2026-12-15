@@ -97,6 +97,7 @@ def detect(P, ds, Nn, faces, r_bore, R_out, cfg=BalanceConfig(), blades=None):
         & (r <= cfg.front_band[1] * faces["r_front_out"]),
     }
     cuts, mask = [], np.zeros(len(P), bool)
+    cut_vertex_masks = []
     diag = {}
     for plane, zm in zones.items():
         idx = np.where(zm)[0]
@@ -152,8 +153,13 @@ def detect(P, ds, Nn, faces, r_bore, R_out, cfg=BalanceConfig(), blades=None):
         for k, cut in found:
             cuts.append(cut)
             near = cKDTree(P[cand[k]]).query(P[idx], distance_upper_bound=cfg.dilate)[0] < np.inf
-            mask[idx[near]] = True
+            one = np.zeros(len(P), bool)
+            one[idx[near]] = True
+            mask |= one
+            cut_vertex_masks.append(one)
     detect.last_diag = diag
+    detect.last_cut_masks = cut_vertex_masks
+    detect.last_cut_records = [asdict(c) for c in cuts]
     return cuts, mask
 
 
@@ -183,6 +189,18 @@ def _frame(u):
     return np.stack([e1, np.cross(u, e1), u])          # rows: x, y, z(axis)
 
 
+def spacing_warning(mesh, link=1.2):
+    """Visible warning when vertices are too far apart for the balance-cut link."""
+    lengths = getattr(mesh, "edges_unique_length", None)
+    if lengths is None or len(lengths) == 0:
+        return None
+    med = float(np.median(np.asarray(lengths, float)))
+    if med > float(link) + 1e-9:
+        return (f"median edge {med:.2f} mm is coarser than the {float(link):g} mm balance-cut link; "
+                "cuts can be missed and a count of zero is not proof there are none")
+    return None
+
+
 def detect_on_build(mesh, solid_mesh, dv, axis_point, axis_dir, cfg=BalanceConfig(), n_model=400000):
     """Balance cuts of a scanned rotor against the BUILT solid (the solid is fitted to the nominal
     surfaces; cuts are too small to move a robust fit).  Returns (json, mesh-face mask of the cuts)."""
@@ -200,6 +218,9 @@ def detect_on_build(mesh, solid_mesh, dv, axis_point, axis_dir, cfg=BalanceConfi
     cuts, vmask = detect(P, np.asarray(dv, float), N[j], faces, r_bore, R_out, cfg)
     fmask = vmask[np.asarray(mesh.faces)].all(1)
     out = cuts_json(cuts)
+    warn = spacing_warning(mesh, cfg.link)
+    if warn:
+        out["spacing_warning"] = warn
     out.update({"search_zones": getattr(detect, "last_diag", {}), "config": asdict(cfg),
                 "faces_axis_frame": {k: round(float(v), 3) for k, v in faces.items()},
                 "frame": "angles about the part axis from the axis-frame x direction",

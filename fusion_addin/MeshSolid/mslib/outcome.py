@@ -25,6 +25,15 @@ def log_tail(path, n=15):
         return []
 
 
+def fillet_line(rep):
+    """One summary line. None when the ladder did not run."""
+    totals = ((rep or {}).get("fillets") or {}).get("totals") or {}
+    if not totals.get("chains"):
+        return None
+    return (f"fillets {totals.get('applied', 0)} applied, {totals.get('reduced', 0)} reduced, "
+            f"{totals.get('skipped', 0)} skipped, {totals.get('timed_out', 0)} timed out")
+
+
 def deviation_line(rep):
     dev = rep.get("deviation") or {}
     acc = dev.get("acceptance") or {}
@@ -48,10 +57,7 @@ def verdict_line(rep):
     m = vd.get("metrics") or {}
     why = ""
     if t.get("result") != "PASS":
-        checks = {c.get("name"): c for c in (t.get("checks") or [])}
-        rms_lim = (checks.get("class_rms") or checks.get("rms_uncapped") or {}).get("limit", 0.03)
-        names = {"class_rms": f"rms {_f(m.get('rms_uncapped'))} > {_f(rms_lim)} mm",
-                 "rms_uncapped": f"rms {_f(m.get('rms_uncapped'))} > {_f(rms_lim)} mm",
+        names = {"rms_uncapped": f"rms {_f(m.get('rms_uncapped'))} > 0.03 mm",
                  "pass_pct_v1": f"{_f(m.get('pass_pct_v1'), 1)} % within ±0.05 mm < 90 %",
                  "pct_excluded": f"{_f(m.get('pct_excluded'), 1)} % excluded > 5 %"}
         why = " (" + "; ".join(names.get(k, k) for k in t.get("failed") or []) + ")"
@@ -84,28 +90,19 @@ def explain(rc, rep, log_path, timeout_s=None, step_path=None):
     if vl:
         dl = (dl + "\n" + vl) if dl else vl
     step = rep.get("step") or step_path
-    if rep.get("end_reason") == "approx_hull" or rep.get("label") == "LOW ACCURACY":
-        return dict(kind="approx_hull", title="LOW ACCURACY", importable=False, step=None,
-                    message=(f"{failure or 'Convex hull written.'} The file is named _APPROX and it does not pass."
-                             + (f"\n{dl}" if dl else "")),
-                    hint="Rebuild without --allow-approx once the builder can place the part.")
-    if rep.get("end_reason") == "time_cap" or rc == 6 or (status == "timeout" and rep.get("end_reason") != "cancelled"):
-        return dict(kind="run_cap", title="Run cap", importable=False, step=None,
-                    message=f"{failure or 'The run hit its time cap.'} Nothing was imported.{tail_txt}",
-                    hint="The run cap is 90 minutes. A shorter --time-budget still applies; it cannot be raised above 90 minutes.")
-    if rep.get("end_reason") in ("builder_failed", "stage_limit") or rc == 4:
-        bf = rep.get("builder_failure") or rep.get("stage_limit") or {}
-        where = ""
-        if isinstance(bf, dict) and (bf.get("stage") or bf.get("builder")):
-            where = f" Stage {bf.get('stage') or '?'}, builder {bf.get('builder') or bf.get('stage') or '?'}."
-        return dict(kind="builder_failed", title="Builder failed", importable=False, step=None,
-                    message=f"{failure or 'The builder failed.'}{where}\nNothing was imported.{tail_txt}",
-                    hint="The report names the stage, the builder and the features it could not place.")
+    if status == "ok_approx" and step and os.path.exists(step):
+        return dict(kind="approx", title="Approximate solid", importable=True, step=step,
+                    message=("LOW ACCURACY. This STEP is an approximate solid (file name ends in _APPROX). "
+                             "It is not a pass against the selected class. "
+                             + (rep.get("approximate") or {}).get("warning", "")),
+                    hint="Check the approximate area and volume in the report before machining or printing from it.")
     if status == "ok" and step and os.path.exists(step):
         return dict(kind="ok", title="Solid ready", importable=True, step=step,
                     message=("The engine built one valid solid within its own deviation limits (engine-limit result); "
                              "the target verdict below is the honest accuracy check." if vl else
-                             "The engine built one valid solid within its deviation limits.") + (f"\n{dl}" if dl else ""),
+                             "The engine built one valid solid within its deviation limits.")
+                    + (f"\n{dl}" if dl else "")
+                    + (f"\n{fillet_line(rep)}" if fillet_line(rep) else ""),
                     hint="")
     if status == "ok":
         return dict(kind="missing_step", title="STEP file missing", importable=False, step=None,

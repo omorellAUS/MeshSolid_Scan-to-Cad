@@ -20,6 +20,59 @@ from scipy.spatial import cKDTree
 DEFAULTS = {"support_mm": 0.2, "boundary_margin_mm": 1.5, "max_unsupported_pct": 0.5, "n_samples": 200000,
             "patch_link_mm": 2.0}
 
+# unsupported_solid_pct is the percentage of the solid surface the scan does not
+# back beyond the support tolerance. Samples next to an open scan boundary, and
+# samples on an excluded or hand-entered feature, are left out. It is unbacked
+# solid, not extra stock on the scan.
+# missing_material_pct is the 2.0.2 name, kept as a JSON alias for this release only.
+MISSING_MATERIAL_DOC = (
+    "unsupported_solid_pct is the percentage of the solid surface that the scan does not "
+    "back beyond the support tolerance (support_gate unsupported_pct). Samples next to an "
+    "open scan boundary and samples on an excluded or hand-entered feature are left out. "
+    "It is unbacked solid. missing_material_pct is the same number, kept as an alias for "
+    "the 2.0.3 release only."
+)
+
+
+def unsupported_solid_pct(gate):
+    """Unbacked-solid percentage, or None when the support gate did not produce one."""
+    return missing_material_pct(gate)
+
+
+def missing_material_pct(gate):
+    """2.0.2 name. Same number as ``unsupported_solid_pct``."""
+    if not isinstance(gate, dict) or "unsupported_pct" not in gate:
+        return None
+    try:
+        value = float(gate["unsupported_pct"])
+    except (TypeError, ValueError):
+        return None
+    if value != value:
+        return None
+    return value
+
+
+def attach_missing_material(rep, gate=None):
+    """Put ``missing_material_pct`` on an engine or Metrology report. Always sets the key."""
+    if not isinstance(rep, dict):
+        raise TypeError("report must be a dict")
+    src = gate
+    if src is None:
+        src = (rep.get("deviation") or {}).get("solid_to_scan_gate") if isinstance(rep.get("deviation"), dict) else None
+    if src is None and isinstance(rep.get("stats"), dict):
+        src = rep["stats"].get("solid_to_scan_gate")
+    pct = unsupported_solid_pct(src)
+    for key in ("unsupported_solid_pct", "missing_material_pct"):
+        rep[key] = pct
+    rep["missing_material_definition"] = MISSING_MATERIAL_DOC
+    rep["unsupported_solid_alias"] = "missing_material_pct is the 2.0.2 name and matches unsupported_solid_pct for this release"
+    for block_name in ("deviation", "stats", "verdict"):
+        block = rep.get(block_name)
+        if isinstance(block, dict):
+            block["unsupported_solid_pct"] = pct
+            block["missing_material_pct"] = pct
+    return pct
+
 
 def scan_boundary_vertices(scan):
     """Vertex indices on open boundary edges (edges used by one face)."""
@@ -31,7 +84,7 @@ def scan_boundary_vertices(scan):
     return np.unique(e[one].ravel()) if len(one) else np.zeros(0, int)
 
 
-def solid_to_scan(scan, solid_tm, cfg=None, seed=7, excluded_vertices=None):
+def solid_to_scan(scan, solid_tm, cfg=None, seed=7, excluded_vertices=None, ignore_zones=None):
     """scan: trimesh of the (aligned) scan; solid_tm: trimesh of the solid.  excluded_vertices: scan vertices
     left out of the deviation (named exclusions); solid samples whose nearest scan point is excluded are left
     out here too.  Returns the gate dict."""
@@ -67,6 +120,9 @@ def solid_to_scan(scan, solid_tm, cfg=None, seed=7, excluded_vertices=None):
     exc = np.zeros(len(Q), bool)
     if excluded_vertices is not None and np.any(excluded_vertices):
         exc = (~sup) & np.asarray(excluded_vertices, bool)[j]
+    if ignore_zones:
+        from .exclusions import mask_on_cylinders
+        exc = exc | mask_on_cylinders(Q, ignore_zones)
     unc = (~sup) & (~exc) & near_b[j]
     uns = (~sup) & (~exc) & (~near_b[j])
     pct = lambda m: round(100.0 * float(m.sum()) / len(Q), 4)  # noqa: E731
