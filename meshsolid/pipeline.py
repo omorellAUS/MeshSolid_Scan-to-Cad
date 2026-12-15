@@ -87,6 +87,14 @@ class Params:
     consolidate: bool = True     # pre-build: merge same-surface regions, absorb explained slivers, drop degenerate slivers
     rim_slots: str = "auto"      # flat-floored end-face pockets open to the rim: auto = cut each confident slot on non-impellers (not on a recognised impeller: face_features classifies them) | on | off
     fillets: str = "off"         # impeller post-build fillet ladder: off (no mesh walk) | ladder | auto
+    mesh_source: str | None = None          # scan | cad_export; declared source, stored on the report
+    parts_csv: str | None = None            # parts.csv whose source column names the mesh
+    balance_depth_cap_mm: float = 5.0
+    balance_area_cap_mm2: float = 2500.0
+    backface_ring: bool = False
+    backface_ring_mm: float | None = None
+    fuse_fast: bool = False
+    fuse_bench: bool = False
 
 
 def _prim_dims(p: F.Primitive):
@@ -1232,6 +1240,20 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     attempts = []
     b = None
     tb = time.time()
+    # 2.0.6 choices this tree does not build as their own method. turned is the revolve
+    # profile; prismatic and split_and_keep follow auto, which is what their 2.0.6 help said
+    # they do when the part is not a pure prism or after counting bodies.
+    if pr.builder == "turned":
+        rep.setdefault("warnings", []).append(
+            "builder turned uses the revolve profile path on this tree")
+        pr.builder = "revolve"
+    elif pr.builder in ("prismatic", "split_and_keep"):
+        rep.setdefault("warnings", []).append(
+            f"builder {pr.builder} follows the auto path on this tree")
+        pr.builder = "auto"
+    if getattr(pr, "fuse_fast", False) or getattr(pr, "fuse_bench", False):
+        rep.setdefault("warnings", []).append(
+            "fuse-fast and fuse-bench are recorded; this tree still uses the ordinary fuse")
     if pr.builder in ("auto", "extrude") and not special:
         # 2.5D parts (plates, printed brackets): straight prisms of the mesh cross-section, lines + arcs
         from .extrude import build_extrusion, prismatic_axis

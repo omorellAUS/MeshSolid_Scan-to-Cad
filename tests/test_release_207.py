@@ -15,7 +15,7 @@ from meshsolid.pipeline import CURRENT, Params, _stage
 
 
 def test_version_is_2_0_7():
-    assert __version__ == "2.0.7"
+    assert __version__ == "2.0.7.1"
 
 
 def test_run_cap_is_ninety_minutes_and_absolute():

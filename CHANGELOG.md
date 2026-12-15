@@ -1,3 +1,7 @@
+# MeshSolid 2.0.7.1
+
+The published 2.0.7 CLI rejected `--accuracy organic`. Choices are again `machined`, `printed`, `organic` and `rough_scan`. Organic is 0.100/0.200 mm and rough_scan is 0.250/0.500 mm. Flags that 2.0.6 accepted and 2.0.7 dropped are accepted again: `--mesh-source`, `--parts`, `--balance-depth-cap`, `--balance-area-cap`, `--backface-ring`, `--backface-ring-mm`, `--fuse-fast`, `--fuse-bench`, and builder choices `prismatic`, `turned` and `split_and_keep`. On this tree, `turned` uses the revolve profile and `prismatic` / `split_and_keep` follow auto. `--fuse-fast` and `--fuse-bench` are stored; the ordinary fuse still runs.
+
 # MeshSolid 2.0.7
 
 Honest results. A failed build is a named failure with its own exit code. The convex hull is written only with `--allow-approx`, keeps `end_reason: approx_hull` and the LOW ACCURACY label, and never passes. Exit codes are 0 pass, 2 bad options, 3 gate rejected, 4 builder failed, 5 crash, 6 run cap (`time_cap`). One engine run is capped at 90 minutes. The report stores each stage's start and duration, and a stage that overruns its limit stops the run. The splitter "no crossing" in `t_at_r` is a builder failure. Non-manifold edges are repaired or listed by count and location. `--gears off` warns when helical teeth are detected. The metrology verdict uses the class rms limit; the 0.03 mm scan-noise target is unchanged. Impeller post-build steps are timed. `fast-simplification` is an install requirement and is used for recognition only; deviation keeps the full scan.

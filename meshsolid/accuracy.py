@@ -69,11 +69,11 @@ def resolve_gates(accuracy: str | None, tol: float,
     }
 
 # --- 1.0.6: additional accuracy classes ---
-ORGANIC_RMS_MM = 0.20      # loose gate for organic/impeller non-prismatic parts
-ORGANIC_P95_MM = 0.40      # 2× ratio
+ORGANIC_RMS_MM = 0.10      # ROADMAP organic class (was 0.20 in the 1.0.6 ladder)
+ORGANIC_P95_MM = 0.20
 
-ROUGH_SCAN_RMS_MM = 0.50   # very loose for rough hand-held scans
-ROUGH_SCAN_P95_MM = 1.00   # 2× ratio
+ROUGH_SCAN_RMS_MM = 0.25   # ROADMAP rough_scan class (was 0.50 in the 1.0.6 ladder)
+ROUGH_SCAN_P95_MM = 0.50
 
 CLASSES = ("machined", "printed", "organic", "rough_scan")
 
@@ -106,8 +106,8 @@ def resolve_gates(accuracy: str | None, tol: float | None,
     accuracy classes:
       machined   : rms ≤ 1.5·tol,      p95 ≤ 3·tol      (default, unchanged)
       printed    : rms ≤ 0.05 mm,      p95 ≤ 0.10 mm      (absolute, opt-in)
-      organic    : rms ≤ 0.20 mm,      p95 ≤ 0.40 mm      (loose, non-prismatic / impeller)
-      rough_scan : rms ≤ 0.50 mm,      p95 ≤ 1.00 mm      (very loose, hand-held)
+      organic    : rms ≤ 0.10 mm,      p95 ≤ 0.20 mm
+      rough_scan : rms ≤ 0.25 mm,      p95 ≤ 0.50 mm
 
     Explicit accept_rms / accept_p95 always override the class defaults.
     """

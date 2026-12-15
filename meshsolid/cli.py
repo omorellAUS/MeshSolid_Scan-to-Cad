@@ -171,7 +171,7 @@ def _write_scoreboard_row(rep, mesh_path=None, step_path=None):
         writer.writerow(row)
 
 
-def main(argv=None):
+def build_parser():
     ap = argparse.ArgumentParser(prog="python -m meshsolid",
                                  description="Mesh (STL/OBJ) -> analytic B-rep solid (STEP) for prismatic parts")
     ap.add_argument("input")
@@ -180,13 +180,36 @@ def main(argv=None):
     ap.add_argument("--deviation-ply", help="write colour-mapped deviation PLY")
     ap.add_argument("--preview", help="write preview PNG (input | solid | deviation)")
     ap.add_argument("--tol", type=float, default=None, help="fit tolerance mm (default: auto from noise estimate)")
-    ap.add_argument("--accuracy", choices=["machined", "printed"], default=None,
-                    help="deviation gate class: machined=1.5/3*tol (default; unset also lets a low-res CAD tessellation loosen the gates to its facet size, see meshsolid.input_class); printed=0.05/0.10 mm absolute for FDM/SLA drone parts. Never auto-applied to machined parts.")
+    ap.add_argument("--accuracy", choices=["machined", "printed", "organic", "rough_scan"], default=None,
+                    help="fixed deviation gate class: "
+                         "machined=1.5/3 x the fit tolerance (default), "
+                         "printed=0.050/0.100 mm, organic=0.100/0.200 mm, rough_scan=0.250/0.500 mm. "
+                         "A class miss is rejected. Blade-scatter cannot override an explicit class. "
+                         "The mesh classifier does not set or tighten this gate.")
+    ap.add_argument("--mesh-source", choices=["scan", "cad_export"], default=None,
+                    help="declared mesh source. Overrides parts.csv. The classifier is only a cross-check.")
+    ap.add_argument("--parts", default=None, help="parts.csv; the source column for this mesh hash is authoritative")
+    ap.add_argument("--balance-depth-cap", type=float, default=5.0,
+                    help="balance-cut depth cap in mm (own cap, not the 5%% exclusion cap)")
+    ap.add_argument("--balance-area-cap", type=float, default=2500.0,
+                    help="balance-cut total-area cap in mm^2 (own cap, not the 5%% exclusion cap)")
+    ap.add_argument("--backface-ring", action="store_true",
+                    help="disregard the impeller backface balance ring (outer annulus, default width 30 mm). "
+                         "Fails with a clear message when the part has no axisymmetric back face.")
+    ap.add_argument("--backface-ring-mm", type=float, default=None,
+                    help="width of that ring in mm, measured inward from the outer edge (implies --backface-ring)")
+    ap.add_argument("--fuse-fast", action="store_true",
+                    help="try one parallel glue fuse for the impeller, then the classic fuse if that is not one valid solid. Off by default.")
+    ap.add_argument("--fuse-bench", action="store_true",
+                    help="opt-in: time OpenCASCADE parallel and glue options on the impeller fuse. "
+                         "Off by default. The default solid is unchanged.")
     ap.add_argument("--sharp-deg", type=float, default=30.0)
     ap.add_argument("--round-tol", type=float, default=0.03)
     ap.add_argument("--no-split-bodies", action="store_true",
                     help="treat a multi-body STL as one mesh (default: build each connected body, multi-body STEP)")
-    ap.add_argument("--builder", choices=["auto", "extrude", "local", "revolve", "cell"], default="auto")
+    ap.add_argument("--builder", choices=["auto", "extrude", "local", "revolve", "cell", "split_and_keep", "prismatic", "turned"], default="auto",
+                    help="turned revolves the scan's axial section and is opt-in; on this tree that is the revolve profile. "
+                         "prismatic and split_and_keep follow auto. auto stays the default.")
     ap.add_argument("--rim-slots", choices=["auto", "on", "off"], default="auto",
                     help="flat-floored end-face pockets open to the rim: auto = cut each confident slot on non-impellers; on a recognised impeller auto does not cut (end-face features go through face_features)")
     ap.add_argument("--balance-cuts", choices=["auto", "on", "off"], default="auto",
@@ -204,7 +227,9 @@ def main(argv=None):
     ap.add_argument("--screws", choices=["auto", "off"], default="auto",
                     help="helical screw rotor recognition (exact helical sweep of the fitted transverse profile)")
     ap.add_argument("--fillets", choices=["off", "ladder", "auto"], default="off",
-                    help="impeller post-build fillet ladder (off skips chain detection)")
+                    help="off (default) leaves edges sharp. ladder fillets concave internal junctions and "
+                         "steps the radius down when the full radius will not build. auto uses the ladder on impellers. "
+                         "Leading-edge tips and balance cuts are skipped.")
     ap.add_argument("--impeller", choices=["auto", "off", "on"], default="auto",
                     help="N-fold bladed rotor path (hub revolve + passage floor + one patterned B-spline blade); "
                          "on = the part IS an impeller: fail with the recogniser's reason instead of falling through "
@@ -225,7 +250,11 @@ def main(argv=None):
     ap.add_argument("--no-round", action="store_true")
     ap.add_argument("--measure", action="append", default=[], metavar="NAME=VALUE",
                     help="physical measurement to check against a named dimension (e.g. D3=40.02)")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None):
+    a = build_parser().parse_args(argv)
     from . import device as D
     try:
         D.set_device(a.device)
@@ -250,9 +279,13 @@ def main(argv=None):
             return 2
         src = merged
     p = Params(tol=a.tol, sharp_deg=a.sharp_deg, round_tol=a.round_tol, do_round=not a.no_round, max_tools=a.max_tools, builder=a.builder, split_bodies=not a.no_split_bodies,
+               backface_ring=bool(a.backface_ring) or a.backface_ring_mm is not None,
+               backface_ring_mm=a.backface_ring_mm,
                balance_cuts=a.balance_cuts, rim_slots=a.rim_slots, gears=a.gears, gear_build=a.gear_build,
                impeller=a.impeller, normalise=a.normalise, screws=a.screws, bearing_build=a.bearing_build, notes=tuple(a.note),
-               time_budget_s=a.time_budget, accuracy=a.accuracy, fillets=a.fillets,
+               time_budget_s=a.time_budget, accuracy=a.accuracy, mesh_source=a.mesh_source, parts_csv=a.parts,
+               balance_depth_cap_mm=a.balance_depth_cap, balance_area_cap_mm2=a.balance_area_cap,
+               fuse_bench=a.fuse_bench, fuse_fast=a.fuse_fast, fillets=a.fillets,
                run_cap_s=a.run_cap, allow_approx=a.allow_approx)
     try:
         rep, *_ = run(src, a.output, a.report, p, a.deviation_ply, a.preview, meas or None)

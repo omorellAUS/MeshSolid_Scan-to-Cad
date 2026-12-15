@@ -9,7 +9,7 @@ is valid, and mesh↔solid deviation passes acceptance (rms ≤ 1.5·tol, p95 �
 Otherwise `status: failed` with a reason and no STEP. Exit codes: 0 pass, 2 bad options, 3 gate rejected, 4 builder failed, 5 crash, 6 run cap.
 Generic quad remeshers leave the scan as another mesh. The quads can still be noisy, non-manifold, or a long way from a solid a CAD system can edit and machine. MeshSolid fits surfaces, builds one validated solid, and measures it under a fixed tolerance class. A run that misses its class stays a failure: the report says why, and Fusion imports nothing.
 ## Run
-The current package version is **2.0.7**, recorded in `meshsolid/__init__.py`, `fusion_addin/MeshSolid/MeshSolid.manifest`, and `package.xml` (GPL-3.0-or-later).
+The current package version is **2.0.7.1**, recorded in `meshsolid/__init__.py`, `fusion_addin/MeshSolid/MeshSolid.manifest`, and `package.xml` (GPL-3.0-or-later).
 ## Current release (2.0.1)
 **[MeshSolid 2.0.1](https://github.com/omorellAUS/MeshSolid_Scan-to-Cad/releases/tag/2.0.1)** is the current release. 2.0.0 put a reliability and traceability layer on the 1.0.2a engine. 2.0.1 adds honest measurement (spec v3) and Stage 3 fuse timing. Stage 3 solid-building geometry is unchanged: the impeller fuse and the STEP deviation gate are the 1.0.2a path. Full notes are in `CHANGELOG.md`. The measurement contract is `docs/measurement_spec_v3.md`.
 ### 2.0.0 — reliability and traceability
@@ -44,7 +44,7 @@ tests/            engine, add-in, metrology, scoreboard, installer packer
 docs/             measurement specs (v1, v2, v3)
 ```
 ### Fusion 360 add-in
-`fusion_addin/MeshSolid/` is a Windows add-in. `MeshSolid.py` places a **MESHSOLID 2.0.7** panel on the Design workspace UTILITIES and MESH tabs, and keeps a command in the ADD-INS dropdown. The two commands are **Mesh to Solid** and **Metrology**.
+`fusion_addin/MeshSolid/` is a Windows add-in. `MeshSolid.py` places a **MESHSOLID 2.0.7.1** panel on the Design workspace UTILITIES and MESH tabs, and keeps a command in the ADD-INS dropdown. The two commands are **Mesh to Solid** and **Metrology**.
 Dialog choices in `mslib/ui_options.py` map onto flags that exist on `python -m meshsolid`:
 | Part type | Engine request |
 | --- | --- |

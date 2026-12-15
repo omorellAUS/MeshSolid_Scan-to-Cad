@@ -5,7 +5,7 @@ flags against the engine's --help.  Nothing here invents engine behaviour: a par
 engine's existing recognisers on/off and picks the accuracy class."""
 from __future__ import annotations
 
-VERSION = "2.0.7"
+VERSION = "2.0.7.1"
 
 # id, label, tooltip, engine options
 PART_TYPES = [
@@ -30,6 +30,8 @@ ACCURACY = [
      "Deviation gate relative to the fit tolerance, which is estimated from the scan noise unless you set one.",
      "machined"),
     ("printed", "Printed (0.05 / 0.10 mm)", "Absolute gate for FDM/SLA parts: rms 0.05 mm, p95 0.10 mm.", "printed"),
+    ("organic", "Organic (0.10 / 0.20 mm)", "Impeller and freeform class: rms 0.10 mm, p95 0.20 mm.", "organic"),
+    ("rough_scan", "Rough scan (0.25 / 0.50 mm)", "Hand-held scan class: rms 0.25 mm, p95 0.50 mm.", "rough_scan"),
 ]
 
 # id, label, engine --device value
