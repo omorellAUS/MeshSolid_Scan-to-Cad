@@ -8,6 +8,50 @@ from pathlib import Path
 import numpy as np
 
 
+def log_step(imp, name, fn):
+    """Time one post-build step. Prints `[impeller] <name> (<s>s)` and stores seconds under post_build."""
+    t = time.perf_counter()
+    try:
+        return fn()
+    finally:
+        sec = round(time.perf_counter() - t, 3)
+        print(f"[impeller] {name} ({sec:.3f}s)", flush=True)
+        slot = imp.setdefault("post_build", {}).setdefault(name, {})
+        slot["seconds"] = sec
+
+
+def _fillet_ladder(mesh, shape, rep, imp, pr):
+    """Time chain detection, edge matching, attempts and combine. `fillets=off` does not walk the mesh."""
+    from . import fillet_ladder as FL
+    mode = getattr(pr, "fillets", "off")
+    if mode in (None, "off", "none"):
+        detected = matched = attempted = {"chains": [], "seconds": 0.0}
+        for name in ("detect_fillet_chains", "edge matching", "attempts", "combine"):
+            print(f"[impeller] {name} (0.000s)", flush=True)
+            imp.setdefault("post_build", {})[name] = {"seconds": 0.0, "skipped": "fillets off"}
+        _shape, block = FL.combine(shape, detected, matched, attempted)
+        block["skipped"] = "fillets off"
+        rep["fillets"] = block
+        imp["fillets"] = block
+        return shape
+
+    detected = log_step(imp, "detect_fillet_chains", lambda: FL.detect_fillet_chains(mesh))
+    matched = log_step(imp, "edge matching", lambda: FL.match_solid_edges(shape, detected))
+    attempted = log_step(imp, "attempts", lambda: FL.attempt_chains(shape, matched))
+
+    def _combine():
+        new_shape, block = FL.combine(shape, detected, matched, attempted)
+        for c in attempted.get("chains") or []:
+            built = c.get("shape")
+            if c.get("applied") and built is not None:
+                new_shape = built
+        rep["fillets"] = block
+        imp["fillets"] = block
+        return new_shape
+
+    return log_step(imp, "combine", _combine)
+
+
 def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, deviation_ply=None,
                  preview_png=None, input_path="", measurements=None, notes=None, N=None, probe_info=None):
     from . import impeller as I
@@ -66,32 +110,44 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
     # when the builder can; concentric bores/registers stay with the hub.  rim_slots auto
     # does not cut on impellers — a one-off back-face slot is class (a), not design geometry.
     ff_vmask = np.zeros(len(mesh.vertices), bool)
-    try:
-        from . import face_features as FF
-        ff, ff_vmask = FF.classify_mesh(mesh, spec.frame.a0, spec.frame.u, spec.frame.e1, spec.r_te,
-                                        n_blades=N or getattr(spec, "N", None))
-        shape, ff = FF.apply_modelled(shape, ff, spec.frame.a0, spec.frame.u, spec.frame.e1, log=lambda *a: None)
-        rep["face_features"] = ff
-        imp["face_features"] = ff.get("summary")
-    except Exception as ex:  # noqa: BLE001
-        rep["face_features"] = {"error": f"{type(ex).__name__}: {ex}"}
-    if getattr(pr, "rim_slots", "auto") == "on":
+
+    def _face_features():
+        nonlocal shape, ff_vmask
         try:
-            from .rim_slots import apply as _rs_apply
-            shape, rep["rim_slots"] = _rs_apply(mesh, shape, spec.frame.a0, spec.frame.u, spec.frame.e1, spec.r_te,
-                                                pr.rim_slots, log=lambda *a: None)
+            from . import face_features as FF
+            ff, ff_vmask = FF.classify_mesh(mesh, spec.frame.a0, spec.frame.u, spec.frame.e1, spec.r_te,
+                                            n_blades=N or getattr(spec, "N", None))
+            shape, ff = FF.apply_modelled(shape, ff, spec.frame.a0, spec.frame.u, spec.frame.e1, log=lambda *a: None)
+            rep["face_features"] = ff
+            imp["face_features"] = ff.get("summary")
         except Exception as ex:  # noqa: BLE001
-            rep["rim_slots"] = {"error": f"{type(ex).__name__}: {ex}"}
-    elif getattr(pr, "rim_slots", "auto") != "off":
-        rep["rim_slots"] = {"skipped": "rim_slots=auto does not cut on impellers; "
-                             "end-face features are classified by face_features "
-                             "(irregular slots and balance cuts are excluded, not cut)",
-                             "flag": "auto"}
+            rep["face_features"] = {"error": f"{type(ex).__name__}: {ex}"}
+
+    log_step(imp, "face_features", _face_features)
+    shape = _fillet_ladder(mesh, shape, rep, imp, pr)
+
+    def _rim_slots():
+        nonlocal shape
+        if getattr(pr, "rim_slots", "auto") == "on":
+            try:
+                from .rim_slots import apply as _rs_apply
+                shape, rep["rim_slots"] = _rs_apply(mesh, shape, spec.frame.a0, spec.frame.u, spec.frame.e1, spec.r_te,
+                                                    pr.rim_slots, log=lambda *a: None)
+            except Exception as ex:  # noqa: BLE001
+                rep["rim_slots"] = {"error": f"{type(ex).__name__}: {ex}"}
+        elif getattr(pr, "rim_slots", "auto") != "off":
+            rep["rim_slots"] = {"skipped": "rim_slots=auto does not cut on impellers; "
+                                 "end-face features are classified by face_features "
+                                 "(irregular slots and balance cuts are excluded, not cut)",
+                                 "flag": "auto"}
+
+    log_step(imp, "rim slots", _rim_slots)
     labels = np.zeros(len(mesh.faces), int)
     # freeform B-spline faces: a 0.01 mm chord deflection (the distance error bound) is far below the fit tolerance; the angular
     # deflection only smooths normals, and a tight one exploded the triangle count on CAD-scan blades (0.5 rad); keeps the
     # tessellation (and the closest-point search) to ~1M triangles
-    dev, _, dv, face_dev, solid_mesh = deviation(mesh, shape, labels, lin=0.01, ang=0.5)
+    dev, _, dv, face_dev, solid_mesh = log_step(
+        imp, "deviation pass 1", lambda: deviation(mesh, shape, labels, lin=0.01, ang=0.5))
     # scan-only geometry (stub/fixture beyond the model, cap) and balance cuts: excluded and listed
     F = spec.frame
     P = np.c_[(mesh.vertices - F.a0) @ F.e1, (mesh.vertices - F.a0) @ F.e2, (mesh.vertices - F.a0) @ F.u]
@@ -108,7 +164,8 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
                                          "balance_cuts remains a listing of irregular cuts on the two planes"}
     ff_faces = ff_vmask[np.asarray(mesh.faces)].any(1) if ff_vmask.any() else np.zeros(len(mesh.faces), bool)
     exf = exv[np.asarray(mesh.faces)].any(1) | bal_faces | ff_faces
-    dev, _, dv, face_dev, solid_mesh = deviation(mesh, shape, labels, lin=0.01, ang=0.5, exclude_faces=exf)
+    dev, _, dv, face_dev, solid_mesh = log_step(
+        imp, "deviation pass 2", lambda: deviation(mesh, shape, labels, lin=0.01, ang=0.5, exclude_faces=exf))
     rep["deviation"] = dev
     vd = dev.get("mesh_vertices_to_solid_excl", dev["mesh_vertices_to_solid"])
     gate_basis = "1.5 x / 3 x the scan-noise tolerance"
@@ -162,22 +219,47 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
                                         + f" ({gate_basis})")
     except Exception as _e:  # noqa: BLE001
         rep["verdict"] = {"error": f"{type(_e).__name__}: {_e}"}
-    try:
-        from .support_gate import solid_to_scan, merge_into_verdict
-        rep["deviation"]["solid_to_scan_gate"] = solid_to_scan(mesh, solid_mesh, excluded_vertices=_ev if "_ev" in dir() else None)
-        merge_into_verdict(rep.get("verdict"), rep["deviation"]["solid_to_scan_gate"])
-    except Exception as _e:  # noqa: BLE001
-        rep["deviation"]["solid_to_scan_gate"] = {"error": f"{type(_e).__name__}: {_e}"}
+    def _volume():
+        info = {"solid_mm3": binfo.get("volume"), "mesh_mm3": None}
+        try:
+            info["mesh_mm3"] = round(float(abs(mesh.volume)), 3)
+        except Exception:  # noqa: BLE001
+            info["mesh_mm3"] = None
+        if info["solid_mm3"] is not None and info["mesh_mm3"]:
+            info["abs_error_mm3"] = round(abs(float(info["solid_mm3"]) - info["mesh_mm3"]), 3)
+        rep["volume_check"] = info
+        return info
+
+    log_step(imp, "volume check", _volume)
+
+    def _unsupported():
+        try:
+            from .support_gate import solid_to_scan, merge_into_verdict
+            rep["deviation"]["solid_to_scan_gate"] = solid_to_scan(
+                mesh, solid_mesh, excluded_vertices=_ev if "_ev" in dir() else None)
+            merge_into_verdict(rep.get("verdict"), rep["deviation"]["solid_to_scan_gate"])
+        except Exception as _e:  # noqa: BLE001
+            rep["deviation"]["solid_to_scan_gate"] = {"error": f"{type(_e).__name__}: {_e}"}
+
+    log_step(imp, "unsupported check", _unsupported)
     if deviation_ply:
         from .deviation import save_deviation_ply
         save_deviation_ply(mesh, dv, deviation_ply)
-    if accepted and out_step:
-        write_step(shape, out_step); rep["step"] = str(out_step); rep["status"] = "ok"
-    elif not accepted:
-        rep["status"] = "failed"
-        rep["failure"] = "impeller solid is valid but deviates beyond the acceptance limits; STEP not written"
-    else:
-        rep["status"] = "ok_no_output"
+
+    def _write_step():
+        if accepted and out_step:
+            write_step(shape, out_step)
+            rep["step"] = str(out_step)
+            rep["status"] = "ok"
+        elif not accepted:
+            rep["status"] = "failed"
+            rep["failure"] = "impeller solid is valid but deviates beyond the acceptance limits; STEP not written"
+            imp.setdefault("post_build", {}).setdefault("STEP write", {})["skipped"] = "gate rejected"
+        else:
+            rep["status"] = "ok_no_output"
+            imp.setdefault("post_build", {}).setdefault("STEP write", {})["skipped"] = "no output path"
+
+    log_step(imp, "STEP write", _write_step)
     if preview_png:
         from .render import render_preview
         try:

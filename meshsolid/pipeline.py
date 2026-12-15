@@ -84,6 +84,7 @@ class Params:
                                               # the full mesh is kept for deviation
     consolidate: bool = True     # pre-build: merge same-surface regions, absorb explained slivers, drop degenerate slivers
     rim_slots: str = "auto"      # flat-floored end-face pockets open to the rim: auto = cut each confident slot on non-impellers (not on a recognised impeller: face_features classifies them) | on | off
+    fillets: str = "off"         # impeller post-build fillet ladder: off (no mesh walk) | ladder | auto
 
 
 def _prim_dims(p: F.Primitive):

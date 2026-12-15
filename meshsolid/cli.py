@@ -201,6 +201,8 @@ def main(argv=None):
                     help="envelope: for a recognised catalogue bearing also write <out>.envelope.step (plain d x D x B ring)")
     ap.add_argument("--screws", choices=["auto", "off"], default="auto",
                     help="helical screw rotor recognition (exact helical sweep of the fitted transverse profile)")
+    ap.add_argument("--fillets", choices=["off", "ladder", "auto"], default="off",
+                    help="impeller post-build fillet ladder (off skips chain detection)")
     ap.add_argument("--impeller", choices=["auto", "off", "on"], default="auto",
                     help="N-fold bladed rotor path (hub revolve + passage floor + one patterned B-spline blade); "
                          "on = the part IS an impeller: fail with the recogniser's reason instead of falling through "
@@ -231,7 +233,7 @@ def main(argv=None):
     p = Params(tol=a.tol, sharp_deg=a.sharp_deg, round_tol=a.round_tol, do_round=not a.no_round, max_tools=a.max_tools, builder=a.builder, split_bodies=not a.no_split_bodies,
                balance_cuts=a.balance_cuts, rim_slots=a.rim_slots, gears=a.gears, gear_build=a.gear_build,
                impeller=a.impeller, normalise=a.normalise, screws=a.screws, bearing_build=a.bearing_build, notes=tuple(a.note),
-               time_budget_s=a.time_budget, accuracy=a.accuracy)
+               time_budget_s=a.time_budget, accuracy=a.accuracy, fillets=a.fillets)
     rep, *_ = run(a.input, a.output, a.report, p, a.deviation_ply, a.preview, meas or None)
     if rep.get("input_error"):
         print("status: failed")
