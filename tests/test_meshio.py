@@ -25,7 +25,5 @@ def test_non_manifold_reported():
     v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1]], float)
     f = np.array([[0, 1, 2], [1, 0, 3], [0, 1, 4]])   # edge 0-1 shared by 3 faces
     _, rep = repair_mesh(v, f)
-    assert rep.non_manifold_repaired == 1
-    assert rep.non_manifold_repaired_locations
-    assert rep.non_manifold_repaired_locations[0]["midpoint_mm"] == [0.5, 0.0, 0.0]
-    assert rep.non_manifold_edges == 0
+    assert rep.non_manifold_edges == 1
+    assert not rep.watertight

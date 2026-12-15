@@ -591,7 +591,7 @@ def test_toolbar_panels_promoted_on_utilities_and_mesh_and_cleaned_up(monkeypatc
     assert os.path.isfile(os.path.join(cd.resourceFolder, "32x32.png"))
     for pid in ("MeshSolidPanel_Utilities", "MeshSolidPanel_Mesh"):
         p = reg[pid]
-        assert p.name == "MESHSOLID 2.0.7"
+        assert p.name == "MESHSOLID 2.0.6"
         for cid in (m.CMD_ID, "meshsolid_metrology"):
             c = p.controls.itemById(cid)
             assert c is not None and c.isPromoted and c.isPromotedByDefault, cid
@@ -1926,67 +1926,3 @@ def test_face_exports_are_named_by_surface_type(monkeypatch, tmp_path):
     assert face_label(out[0]) == "face 1 (cone)" and face_label(out[1], 1) == "face 2 (plane)"
     cmd, reg = _metro_cmd(Metro)
     assert "Outer rim" in reg["ex_tip"].name and "nose cone" in reg["ex_tip"].tooltipDescription
-
-
-def _exit_mods():
-    sys.path.insert(0, str(ROOT / "fusion_addin" / "MeshSolid"))
-    from meshsolid.exitcodes import exit_code
-    from mslib.outcome import explain
-    return exit_code, explain
-
-
-def test_exit_code_0_pass(tmp_path):
-    exit_code, explain = _exit_mods()
-    step = tmp_path / "ok.step"
-    step.write_text("ISO-10303-21;")
-    rep = {"status": "ok", "end_reason": "ok", "step": str(step)}
-    assert exit_code(rep) == 0
-    o = explain(0, rep, str(tmp_path / "none.log"), step_path=str(step))
-    assert o["kind"] == "ok" and o["importable"]
-
-
-def test_exit_code_2_bad_options():
-    exit_code, explain = _exit_mods()
-    rep = {"status": "failed", "end_reason": "bad_input", "input_error": "not a flag",
-           "failure": "input mesh: not a flag"}
-    assert exit_code(rep) == 2
-    o = explain(2, rep, "/none")
-    assert o["kind"] == "bad_input" and not o["importable"]
-
-
-def test_exit_code_3_gate_rejected():
-    exit_code, explain = _exit_mods()
-    rep = {"status": "failed", "end_reason": "gate_rejected", "failure": "deviates",
-           "deviation": {"mesh_vertices_to_solid": {"rms": 0.3, "p95": 0.6},
-                         "acceptance": {"rms_limit": 0.1, "p95_limit": 0.2, "passed": False}}}
-    assert exit_code(rep) == 3
-    o = explain(3, rep, "/none")
-    assert o["kind"] == "gate" and not o["importable"]
-
-
-def test_exit_code_4_builder_failed():
-    exit_code, explain = _exit_mods()
-    rep = {"status": "failed", "end_reason": "builder_failed",
-           "failure": "builder failed in stage 'impeller' (impeller.t_at_r): no crossing",
-           "builder_failure": {"stage": "impeller", "builder": "impeller.t_at_r",
-                               "features": ["splitter meridional crossing"]}}
-    assert exit_code(rep) == 4
-    o = explain(4, rep, "/none")
-    assert o["kind"] == "builder_failed" and not o["importable"] and "impeller" in o["message"]
-
-
-def test_exit_code_5_crash():
-    exit_code, explain = _exit_mods()
-    rep = {"status": "incomplete", "end_reason": "crashed", "last_stage": "deviation"}
-    assert exit_code(rep) == 5
-    o = explain(5, rep, "/none")
-    assert o["kind"] == "crash" and not o["importable"]
-
-
-def test_exit_code_6_run_cap():
-    exit_code, explain = _exit_mods()
-    rep = {"status": "timeout", "end_reason": "time_cap", "last_stage": "impeller",
-           "failure": "run cap of 5400 s exceeded during stage 'impeller'. No STEP written."}
-    assert exit_code(rep) == 6
-    o = explain(6, rep, "/none")
-    assert o["kind"] == "run_cap" and not o["importable"] and "5400" in o["message"]

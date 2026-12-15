@@ -15,13 +15,12 @@ from . import __version__
 from . import fit as F
 from .build import build_solid
 from .build_local import build_local
-from .noise import auto_tol
+from .noise import auto_tol, auto_tol_detail
 from .deviation import deviation, save_deviation_ply
 from .meshio import load_mesh
 from .occ_util import write_step
 from .segment import MeshGraph, SegParams, region_points, segment
 from .snap import snap
-from .shell_ladder import _shell_closing_ladder
 
 
 @dataclass
@@ -33,7 +32,7 @@ class Params:
     snap_angle_deg: float = 2.0
     accept_rms: float | None = None   # deviation acceptance: rms <= this (default from accuracy class)
     accept_p95: float | None = None   # p95 <= this (default from accuracy class)
-    accuracy: str | None = None       # "machined" (default) | "printed" (0.05 mm rms); see meshsolid.accuracy
+    accuracy: str | None = None       # machined | printed | organic | rough_scan; fixed limits in meshsolid.accuracy
     max_tools: int = 80          # cell-decomposition limit (fallback builder)
     # rotor balance cuts on the two end faces: "auto" = only for rotors that are not plain turned bodies
     # (bladed/toothed parts, which the revolve builder cannot build); a turned body such as a casing is
@@ -62,10 +61,18 @@ class Params:
     drop_faceless_rounds: int = 2      # build retries releasing small regions that got no trimmed face
     drop_faceless_area_frac: float = 0.01
     normalise: str = "report"    # "report": compute + store the scan->normalised 4x4 only; "apply": work axis-up/nose-up in mm, outputs mapped back to the scan frame
-    time_budget_s: float = 0.0   # wall-clock budget (0 = the run cap): a watchdog marks the report time_cap and stops the run
-    run_cap_s: float = 5400.0     # configurable ceiling for one run; never above the absolute 90 min cap
-    allow_approx: bool = False    # write a convex hull as <name>_APPROX.step; end_reason approx_hull, never a pass
-    # 1.0.3 per-stage limits: seconds each named stage may use before the run ends with a readable reason.
+    time_budget_s: float = 0.0   # wall-clock budget (0 = none): a watchdog process marks the report "timeout" with the stage and stops the run; stages with their own budgets scale to it
+    mesh_source: str | None = None   # scan | cad_export from CLI; else parts.csv. The classifier cannot set the gate.
+    parts_csv: str | None = None
+    balance_depth_cap_mm: float = 5.0
+    balance_area_cap_mm2: float = 2500.0
+    # None = off. A positive width disregards that many mm of the back face, inward from the rim.
+    backface_ring_mm: float | None = None
+    backface_ring: bool = False  # on with no width: scale to min(30 mm, 0.25 * outer radius)
+    fuse_bench: bool = False         # opt-in OpenCASCADE parallel/glue timings; off leaves the default solid
+    fuse_fast: bool = False          # off: classic fuse. on: try one parallel glue fuse, then classic
+    fillets: str = "off"             # off | ladder. off leaves every edge sharp
+    # Per-stage caps (seconds). With a run budget the cap is shortened to the time still left.
     stage_limits: dict = field(default_factory=lambda: {
         "load_repair": 120.0,
         "normalise": 60.0,
@@ -81,12 +88,25 @@ class Params:
         "deviation": 300.0,
         "preview": 60.0,
     })
-    stage_heartbeat_s: float = 5.0        # heartbeat file update interval (s); 0 disables
-    decimate_for_recognition: int = 300_000   # meshes above this face count are decimated for recognition;
-                                              # the full mesh is kept for deviation
+    stage_heartbeat_s: float = 5.0   # child-process heartbeat interval; 0 disables. A thread cannot tick during OCC.
+    decimate_for_recognition: int = 300_000  # above this, recognition uses a reduced copy; deviation keeps the full mesh
     consolidate: bool = True     # pre-build: merge same-surface regions, absorb explained slivers, drop degenerate slivers
     rim_slots: str = "auto"      # flat-floored end-face pockets open to the rim: auto = cut each confident slot on non-impellers (not on a recognised impeller: face_features classifies them) | on | off
-    fillets: str = "off"         # impeller post-build fillet ladder: off (no mesh walk) | ladder | auto
+
+
+class _TurnedResult:
+    """Builder result for a turned solid. ``shape`` stays off the JSON report."""
+
+    def __init__(self, shape, info):
+        self.ok = True
+        self.method = "turned"
+        self.shape = shape
+        self.reason = ""
+        self.info = info
+
+    def to_json(self):
+        return {"ok": True, "method": "turned", "features_kept": self.info.get("features_kept"),
+                "features_dropped": self.info.get("features_dropped"), "section": self.info.get("section")}
 
 
 def _prim_dims(p: F.Primitive):
@@ -240,86 +260,105 @@ def _stage_cap(pr, frac, max_s):
     return min(max_s, max(30.0, frac * tb)) if tb > 0 else max_s
 
 
-# ---------------------------------------------------------------------------
-# 1.0.3 heartbeat: a small JSON file next to the report that names the current
-# stage and when it was last touched.  A watcher (or the next stage) can tell
-# a run is stuck when the heartbeat is older than the stage limit.
-# ---------------------------------------------------------------------------
-def _heartbeat_path(report_path):
-    if not report_path:
-        return None
-    return str(Path(report_path).with_suffix(".heartbeat.json"))
-
-
-def _write_heartbeat(stage_name):
-    rp = CURRENT.get("report_path")
-    hp = _heartbeat_path(rp) if rp else None
-    if not hp or not CURRENT.get("t0"):
-        return
-    try:
-        hb = {
-            "stage": stage_name,
-            "ts": time.time(),
-            "elapsed_s": round(time.time() - CURRENT["t0"], 2),
-        }
-        tmp = hp + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(hb, f)
-        os.replace(tmp, hp)
-    except (OSError, ValueError):
-        pass
+END_REASONS = ("ok", "crashed", "cancelled", "timed_out", "rejected_by_gate")
 
 
 def _stage_deadline(pr, stage_name):
-    """Seconds this stage may use: its own limit, shortened by the run budget left."""
-    stage_cap = float(pr.stage_limits.get(stage_name, pr.stage_limits.get("default", 300.0)))
+    """Seconds this stage may use: its own limit, shortened by the run budget still left."""
+    limits = getattr(pr, "stage_limits", None) or {}
+    stage_cap = float(limits.get(stage_name, limits.get("default", 300.0)))
     left = time_left()
     if left == float("inf"):
         return stage_cap
     return max(5.0, min(stage_cap, left - max(30.0, 0.2 * left)))
 
 
-def _stage(rep, name):
-    """Open a stage. `stage_times[name]` is {start_s, duration_s}. duration_s is filled when the next stage starts.
+def _stamp_end_reason(rep):
+    """Every report ends as ok, crashed, cancelled, timed_out or rejected_by_gate."""
+    cur = rep.get("end_reason")
+    if cur in END_REASONS:
+        return cur
+    status = str(rep.get("status") or "").lower()
+    failure = str(rep.get("failure") or "").lower()
+    if status in {"ok", "ok_no_output"}:
+        reason = "ok"
+    elif status in {"timeout", "timed_out"} or "time budget" in failure or "timed out" in failure:
+        reason = "timed_out"
+    elif status in {"cancelled", "canceled"} or "cancelled" in failure or "canceled" in failure:
+        reason = "cancelled"
+    elif status != "ok" and ("acceptance" in failure or "deviates" in failure or "beyond the acceptance" in failure):
+        reason = "rejected_by_gate"
+    else:
+        reason = "crashed"
+    rep["end_reason"] = reason
+    return reason
 
-    A stage whose duration exceeds its entry in Params.stage_limits stops the run. The run cap stops it
-    as well. Stages that are not listed (the impeller stage is one) are bounded only by the run cap.
+
+def _save_report(rep, report_path):
+    _stamp_end_reason(rep)
+    if report_path:
+        Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
+
+
+def _deviation(mesh, shape, labels=None, **kw):
+    """Same call as ``deviation``.
+
+    Face exclusions and labels belong to the recognition mesh, so this does not swap in the
+    full-resolution mesh mid-block (that would index the wrong face list). Full-resolution
+    distances are measured once, in ``_full_resolution_gate``, after this block.
     """
+    return deviation(mesh, shape, labels, **kw)
+
+
+def _full_resolution_gate(mesh, shape, dev, dv, dkw=None):
+    """Remeasure on the untouched full mesh when recognition used a reduced copy.
+
+    Returns ``(dev, dv, ply_mesh)``. With no reduced copy this is ``(dev, dv, mesh)`` and the
+    acceptance boolean already stored on ``dev`` is left as it was, so Stage 3 still writes its STEP.
+    """
+    full = CURRENT.get("deviation_mesh")
+    if full is None or full is mesh or shape is None or not dev:
+        return dev, dv, mesh
+    dev_f, _, dv_f, _, _ = deviation(full, shape, None, **(dkw or {}))
+    dev["mesh_vertices_to_solid_recognition"] = dev.get("mesh_vertices_to_solid")
+    dev["solid_to_mesh_recognition"] = dev.get("solid_to_mesh")
+    dev["mesh_vertices_to_solid"] = dev_f["mesh_vertices_to_solid"]
+    dev["solid_to_mesh"] = dev_f["solid_to_mesh"]
+    dev["full_resolution"] = {"faces": int(len(full.faces)), "vertices": int(len(full.vertices)),
+                              "note": "deviation measured on the full-resolution mesh; recognition used the reduced copy"}
+    return dev, dv_f, full
+
+
+def _stop_for_stage_budget(rep, pr, stage, report_path, t0):
+    """End the run when the remaining budget cannot cover this stage. No budget: never stops."""
+    left = time_left()
+    if left == float("inf"):
+        return False
+    need = _stage_deadline(pr, stage)
+    if left + 1e-9 >= need + 30.0:
+        return False
+    rep["status"] = "timeout"
+    rep["end_reason"] = "timed_out"
+    rep["failure"] = (f"timed out before {stage} (stage limit {need:.0f}s, {left:.0f}s left). No STEP written.")
+    rep["seconds"] = time.time() - t0
+    _stage(rep, "done")
+    _save_report(rep, report_path)
+    return True
+
+
+def _stage(rep, name):
     import sys
-    from .errors import RunCapExceeded, StageLimitExceeded
-    now = time.time()
-    t0 = CURRENT.get("t0") or now
-    prev = CURRENT.get("open_stage")
-    pr = CURRENT.get("params")
-    if prev:
-        slot = rep.setdefault("stage_times", {}).get(prev)
-        if isinstance(slot, dict) and slot.get("duration_s") is None:
-            dur = round(now - CURRENT.get("open_stage_t", now), 3)
-            slot["duration_s"] = dur
-            st = (rep.get("stages") or {}).get(prev)
-            if isinstance(st, dict):
-                st.setdefault("start_s", slot.get("start_s"))
-                st["duration_s"] = dur
-            limit = pr.stage_limits.get(prev) if pr is not None else None
-            if limit is not None and dur > float(limit):
-                raise StageLimitExceeded(prev, float(limit), dur)
-        cap = CURRENT.get("run_cap_s")
-        if cap and CURRENT.get("t0") and (now - CURRENT["t0"]) > float(cap):
-            raise RunCapExceeded(prev, now - CURRENT["t0"], float(cap))
-    start_s = round(now - t0, 3) if CURRENT.get("t0") else 0.0
-    rec = {"start_s": start_s, "duration_s": 0.0 if name == "done" else None}
-    rep.setdefault("stage_times", {})[name] = rec
-    CURRENT["open_stage"] = name
-    CURRENT["open_stage_t"] = now
     rep["last_stage"] = name
-    print(f"[{start_s:8.1f}s] {name}", file=sys.stderr, flush=True)
-    _write_heartbeat(name)
+    rep.setdefault("stage_times", {})[name] = round(time.time() - CURRENT["t0"], 2) if CURRENT["t0"] else 0.0
+    print(f"[{rep['stage_times'][name]:8.1f}s] {name}", file=sys.stderr, flush=True)
+    if CURRENT.get("report_path"):
+        from .heartbeat import set_stage
+        set_stage(CURRENT["report_path"], name)
     if CURRENT.get("report_path") and name != "done":
         # checkpoint: if the process dies (e.g. a segfault inside OCC) the report still says how far it got
         import json as _json
-        part = dict(rep, status="incomplete",
-                    failure=f"process ended during stage '{name}' (crash or kill)",
-                    end_reason="crashed")
+        part = dict(rep, status="incomplete", end_reason="crashed",
+                    failure=f"process ended during stage '{name}' (crash or kill)")
         try:
             Path(CURRENT["report_path"]).write_text(_json.dumps(part, indent=2, default=_js))
         except (TypeError, ValueError, OSError):
@@ -393,63 +432,27 @@ def run(input_path, out_step=None, report_path=None, params: Params | None = Non
         return _run_guarded(input_path, out_step, report_path, pr, deviation_ply, preview_png, measurements, watchdog)
 
 
-def _stop_for_limit(ex, kind):
-    """Write the partial report for a run cap or a stage limit and return no solid."""
-    rep = CURRENT.get("rep") or {"tool": "meshsolid", "stages": {}, "status": "failed"}
-    if kind == "time_cap":
-        rep["status"] = "timeout"
-        rep["end_reason"] = "time_cap"
-        rep["failure"] = f"run cap of {ex.cap:g} s exceeded during stage '{ex.stage}'. No STEP written."
-        rep["timeout"] = {"budget_s": ex.cap, "stage": ex.stage, "by": "run_cap"}
-    else:
-        rep["status"] = "failed"
-        rep["end_reason"] = "stage_limit"
-        rep["failure"] = str(ex)
-        rep["stage_limit"] = {"stage": ex.stage, "limit_s": ex.limit_s, "duration_s": ex.duration_s}
-    step = rep.get("step")
-    if step:
-        try:
-            Path(step).unlink()
-        except OSError:
-            pass
-        rep["step"] = None
-    if CURRENT.get("t0"):
-        rep["seconds"] = round(time.time() - CURRENT["t0"], 3)
-    rp = CURRENT.get("report_path")
-    if rp:
-        try:
-            Path(rp).write_text(json.dumps(rep, indent=2, default=_js))
-        except (TypeError, ValueError, OSError):
-            pass
-    return rep, None, None, [], None
-
-
 def _run_guarded(input_path, out_step, report_path, pr, deviation_ply, preview_png, measurements, watchdog):
     # NOTE: the time budget is wall clock (time.time() here, in budget.py and in the watchdog), so time the PC
     # spends asleep counts against it; keep_awake() above prevents that sleep on Windows.
-    # The 90 min run cap is the absolute ceiling and wins over a longer --time-budget.
-    from .errors import RunCapExceeded, StageLimitExceeded
-    from .exitcodes import effective_run_cap
-    cap = effective_run_cap(pr)
-    CURRENT["run_cap_s"] = cap
-    CURRENT["params"] = pr
-    CURRENT["enforce_cap"] = True
-    wd = watchdog.start(cap, report_path)
+    wd = watchdog.start(pr.time_budget_s, report_path)
+    from . import heartbeat
+    try:
+        hb = heartbeat.start(report_path, getattr(pr, "stage_heartbeat_s", 5.0), time.time())
+    except Exception:  # noqa: BLE001
+        hb = None
     from . import budget
-    budget.set_deadline(time.time() + cap)
+    budget.set_deadline(time.time() + pr.time_budget_s if pr.time_budget_s and pr.time_budget_s > 0 else None)
     try:
         if pr.split_bodies:
             mb = _split_bodies(input_path)
             if mb is not None:
                 return _run_bodies(input_path, mb, out_step, report_path, pr, preview_png)
         return _run(input_path, out_step, report_path, pr, deviation_ply, preview_png, measurements)
-    except RunCapExceeded as ex:
-        return _stop_for_limit(ex, "time_cap")
-    except StageLimitExceeded as ex:
-        return _stop_for_limit(ex, "stage_limit")
     finally:
-        CURRENT["enforce_cap"] = False
         budget.set_deadline(None)
+        heartbeat.stop(hb)
+        CURRENT["deviation_mesh"] = None
         if wd is not None:
             wd.terminate()
             try:
@@ -527,8 +530,11 @@ def _run_bodies(input_path, mb, out_step, report_path, pr, preview_png):
     from OCP.BRep import BRep_Builder
     t0 = time.time()
     bodies, debris = mb
-    rep = {"tool": "meshsolid", "version": __version__, "input": str(input_path), "params": asdict(pr),
-           "status": "failed", "stages": {}, "multi_body": {"bodies": [], "debris": [
+    from .support_gate import MISSING_MATERIAL_DOC as _MM_DOC
+    rep = {"tool": "meshsolid", "version": __version__, "spec_version": "v3", "input": str(input_path),
+           "params": asdict(pr),
+           "status": "failed", "stages": {}, "unsupported_solid_pct": None, "missing_material_pct": None,
+           "missing_material_definition": _MM_DOC, "multi_body": {"bodies": [], "debris": [
                {"faces": int(len(d.faces)), "area": round(float(d.area), 4)} for d in debris]}}
     CURRENT.update(rep=rep, report_path=report_path, t0=t0)
     _stage(rep, "multi_body")
@@ -612,7 +618,6 @@ def _run_bodies(input_path, mb, out_step, report_path, pr, preview_png):
         rep["step"] = str(out_step)
     if ok == n:
         rep["status"] = "ok"
-        rep["end_reason"] = "ok"
     elif ok:
         rep["status"] = "partial"
         rep["failure"] = f"{n - ok} of {n} bodies not built: " + "; ".join(
@@ -625,7 +630,7 @@ def _run_bodies(input_path, mb, out_step, report_path, pr, preview_png):
     rep["seconds"] = time.time() - t0
     _stage(rep, "done")
     if report_path:
-        Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
+        _save_report(rep, report_path)
     return rep, None, None, [], None
 
 
@@ -650,36 +655,10 @@ def _recogniser(rep, name, status, ex=None, **kw):
     return e
 
 
-def _builder_failure(rep, report_path, t0, mesh, ex):
-    """Named builder failure: stage, builder, features it could not place. Exit 4. No solid."""
-    stage = getattr(ex, "stage", None) or rep.get("last_stage") or "build"
-    builder = getattr(ex, "builder", None) or "build"
-    features = list(getattr(ex, "features", None) or [])
-    recogniser = getattr(ex, "recogniser", None)
-    rep["status"] = "failed"
-    rep["end_reason"] = "builder_failed"
-    rep["builder_failure"] = {"stage": stage, "builder": builder, "recogniser": recogniser,
-                              "features": features, "message": str(ex)}
-    feat = "; ".join(features) or "unspecified"
-    rep["failure"] = (f"builder failed in stage '{stage}' ({builder}): {ex}. "
-                      f"Features not placed: {feat}. No STEP written.")
-    rep["seconds"] = time.time() - t0
-    import sys as _sys
-    print(f"FAILURE: {rep['failure']}", file=_sys.stderr, flush=True)
-    _stage(rep, "done")
-    if report_path:
-        Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
-    nfaces = len(mesh.faces) if mesh is not None and getattr(mesh, "faces", None) is not None else 0
-    return rep, None, mesh, [], np.zeros(nfaces, int)
-
-
 def _impeller_required_failure(rep, report_path, t0, mesh, why):
     """Part type = Impeller (impeller='on'): the run fails with the recogniser's reason instead of falling
     through to the general method (whose coaxial/freeform stages can take hours on a dense blade scan)."""
     rep["status"] = "failed"
-    rep["end_reason"] = "builder_failed"
-    rep["builder_failure"] = {"stage": "impeller", "builder": "impeller", "recogniser": "impeller",
-                              "features": [why], "message": why}
     rep["failure"] = f"Part type Impeller: the impeller recogniser could not build this part - {why}"
     rep.setdefault("warnings", []).append("Part type is Impeller, so the general method was not tried. "
                                           "Set Part type to Auto to let it try (slow on dense scans).")
@@ -688,7 +667,7 @@ def _impeller_required_failure(rep, report_path, t0, mesh, why):
     print(f"FAILURE: {rep['failure']}", file=_sys.stderr, flush=True)
     _stage(rep, "done")
     if report_path:
-        Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
+        _save_report(rep, report_path)
     return rep, None, mesh, [], np.zeros(len(mesh.faces), int)
 
 
@@ -709,32 +688,18 @@ def _run(input_path, out_step, report_path, pr, deviation_ply, preview_png, meas
             rep["status"] = "failed"
             rep["failure"] = f"could not map the output back to the scan frame: {nrep['restore_error']}"
         if report_path:
-            Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
+            _save_report(rep, report_path)
     return out
 
 
 def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png, measurements):
-    import hashlib
-    import subprocess
-    from datetime import datetime
-    from . import metrology_spec as MS
     t0 = time.time()
-    repo = Path(__file__).resolve().parents[1]
-
-    def _git(*args):
-        try:
-            return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL).decode().strip()
-        except (OSError, subprocess.CalledProcessError):
-            return "unknown"
-
-    rep = {"tool": "meshsolid", "version": __version__, "input": str(input_path),
+    from .support_gate import MISSING_MATERIAL_DOC
+    rep = {"tool": "meshsolid", "version": __version__, "spec_version": "v3", "input": str(input_path),
            "params": asdict(pr), "status": "failed", "stages": {},
-           "end_reason": None,
-           "spec_version": MS.SPEC_VERSION,
-           "spec_hash": MS.spec_hash(),
-           "git_commit": _git("rev-parse", "HEAD"),
-           "run_id": datetime.utcnow().strftime("%Y%m%d-%H%M%S") + "-" + _git("rev-parse", "--short", "HEAD")}
-    CURRENT.update(rep=rep, report_path=report_path, t0=t0, open_stage=None, params=pr)
+           "unsupported_solid_pct": None, "missing_material_pct": None,
+           "missing_material_definition": MISSING_MATERIAL_DOC}
+    CURRENT.update(rep=rep, report_path=report_path, t0=t0)
     _stage(rep, "load_repair")
     from .meshio import MeshInputError
     try:
@@ -743,50 +708,73 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         rep["status"] = "failed"
         rep["failure"] = f"input mesh: {e}. No STEP written."
         rep["input_error"] = str(e)
-        rep["end_reason"] = "bad_input"
+        rep["end_reason"] = "crashed"
         rep["seconds"] = time.time() - t0
         _stage(rep, "done")
-        if report_path:
-            Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
+        _save_report(rep, report_path)
         return rep, None, None, [], None
-    # 1.0.3 scale / units check: flag a ~1,650 mm mesh (could be mm or inches) before recognition.
+    from . import normalise as _NZ
     try:
-        from . import normalise as _NZ
         rep["units"] = _NZ.check_units(mesh)
     except Exception as ex:  # noqa: BLE001
         rep.setdefault("warnings", []).append(f"units check skipped ({type(ex).__name__}: {ex})")
+    CURRENT["deviation_mesh"] = None
+    try:
+        rec, dev, dinfo = _NZ.recognition_meshes(mesh, int(getattr(pr, "decimate_for_recognition", 300_000) or 300_000))
+    except Exception as ex:  # noqa: BLE001
+        rec, dev, dinfo = mesh, mesh, None
+        rep.setdefault("warnings", []).append(f"recognition reduction skipped ({type(ex).__name__}: {ex})")
+    if dinfo:
+        rep["decimation"] = dinfo
+        CURRENT["deviation_mesh"] = dev
+        mesh = rec
     _stage(rep, "normalise")
     try:
-        from . import normalise as _NZ
         mesh, rep["normalise"] = _NZ.apply(mesh, getattr(pr, "normalise", "report") or "report")
+        if dinfo and (rep.get("normalise") or {}).get("applied") and CURRENT.get("deviation_mesh") is not None:
+            full = CURRENT["deviation_mesh"].copy()
+            full.apply_transform(np.asarray(rep["normalise"]["transform_scan_to_normalised"], float))
+            CURRENT["deviation_mesh"] = full
     except Exception as ex:  # noqa: BLE001
         rep["normalise"] = {"mode": getattr(pr, "normalise", "report"), "applied": False,
                             "error": f"{type(ex).__name__}: {ex}"}
-    # Recognition may use a reduced copy. Deviation always uses the full scan (never a decimated user scan).
-    scan_mesh = mesh
-    mesh_recog = mesh
-    if len(mesh.faces) > pr.decimate_for_recognition:
-        try:
-            from . import normalise as _NZ
-            mesh_recog = _NZ.decimate_for_recognition(mesh, target=pr.decimate_for_recognition)
-            rep["decimation"] = {"from_faces": len(scan_mesh.faces),
-                                 "to_faces": len(mesh_recog.faces),
-                                 "target": pr.decimate_for_recognition,
-                                 "used_for": "recognition",
-                                 "deviation": "full scan",
-                                 "note": "recognition may use the reduced mesh; deviation uses the full scan"}
-        except ModuleNotFoundError as ex:
-            rep.setdefault("warnings", []).append(str(ex))
-        except Exception as ex:  # noqa: BLE001
-            rep.setdefault("warnings", []).append(f"decimation skipped ({type(ex).__name__}: {ex})")
     sigma, exact = None, None
+    _tol_detail = None
     if pr.tol is None:
-        tol, sigma, exact = auto_tol(mesh)
+        _tol_detail = auto_tol_detail(mesh)
+        tol, sigma, exact = _tol_detail["tol"], _tol_detail["sigma"], _tol_detail["exact"]
     else:
         tol = pr.tol
     from . import device as _D
     rep["device"] = _D.report()
     rep["tolerance"] = {"tol": tol, "noise_sigma_est": sigma, "exact_mesh_detected": exact, "auto": pr.tol is None}
+    CURRENT["backface_ring_mask"] = None
+    ring_mm = getattr(pr, "backface_ring_mm", None)
+    if ring_mm is not None or getattr(pr, "backface_ring", False):
+        from .balance_ring import BackfaceRingError, detect_backface_ring
+        from .metrology import rotation_axis
+        try:
+            centre, direction = rotation_axis(mesh)
+            ring = detect_backface_ring(mesh.vertices, centre, direction, ring_mm,
+                                        normals=np.asarray(mesh.vertex_normals, float))
+        except BackfaceRingError as exc:
+            rep["status"] = "failed"
+            rep["end_reason"] = "crashed"
+            rep["failure"] = str(exc)
+            rep["seconds"] = time.time() - t0
+            _stage(rep, "done")
+            _save_report(rep, report_path)
+            return rep, None, None, [], None
+        except ValueError as exc:
+            rep["status"] = "failed"
+            rep["end_reason"] = "crashed"
+            rep["failure"] = str(exc)
+            rep["seconds"] = time.time() - t0
+            _stage(rep, "done")
+            _save_report(rep, report_path)
+            return rep, None, None, [], None
+        rep["backface_ring"] = ring["public"]
+        CURRENT["backface_ring_mask"] = np.asarray(ring["mask"], bool)
     # CAD-tessellated STL (prints exported from CAD): tolerance from the facet chord sag, smooth faceted
     # skins routed to the freeform path (meshsolid.facets)
     from . import facets as _FA
@@ -805,28 +793,56 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         rep["tolerance"]["from"] = "facet chord sag (CAD tessellation)"
     from .accuracy import resolve_gates
     _gates = resolve_gates(pr.accuracy, tol, pr.accept_rms, pr.accept_p95)
-    # input class (scan / decimated / CAD tessellation / low-res tessellation): noise + gate policy, logged
+    # input class is a cross-check. The declared source (CLI or parts.csv) is authoritative.
+    # The classifier never sets or tightens the acceptance gate.
     try:
         from . import input_class as _IC
+        from .mesh_source import apply_cross_check, gates_for_declared_scan, lookup_parts_csv, normalize_source
         _ic = _IC.classify(mesh, sigma, exact, fst)
         _ne, _nsrc = _IC.effective_noise(_ic, sigma)
         _ic["noise_sigma_effective_mm"] = None if _ne is None else round(_ne, 5)
         _ic["noise_source"] = _nsrc
         rep["tolerance"]["noise_sigma_effective"] = _ic["noise_sigma_effective_mm"]
-        if (_ic["class"] == "lowres_tessellation" and pr.accuracy in (None, "") and pr.accept_rms is None
-                and pr.accept_p95 is None):
-            _gates = _IC.lowres_gates(_ic, _gates, tol)
-            _ic["gates"] = "loosened to the facet size"
-        else:
-            _ic["gates"] = "unchanged"
+        declared = normalize_source(getattr(pr, "mesh_source", None))
+        if declared is None and getattr(pr, "parts_csv", None):
+            import hashlib
+            digest = hashlib.sha256(Path(input_path).read_bytes()).hexdigest()
+            declared = lookup_parts_csv(pr.parts_csv, digest)
+            _ic["parts_csv"] = str(pr.parts_csv)
+            _ic["input_mesh_sha256"] = digest
+        _gates, cross = apply_cross_check(_ic, _gates, declared)
+        if _tol_detail is not None and cross["source"] == "scan":
+            _reason = "exact mesh" if _tol_detail["exact"] else (
+                "facet sag" if str((rep.get("tolerance") or {}).get("from") or "").startswith("facet")
+                else "classifier")
+            _gates, _gwarn = gates_for_declared_scan(cross["source"], _gates, _tol_detail["scan_tol"], reason=_reason)
+            if _gates.get("exact_mesh_gate_ignored"):
+                rep["tolerance"]["exact_mesh_tol"] = _tol_detail["tol"]
+                rep["tolerance"]["gate_tol"] = _gates["tol"]
+                rep["tolerance"]["gate_note"] = ("acceptance gate uses the scan-noise tolerance; "
+                                                 "exact-mesh / sag was not allowed to tighten it")
+            if _gwarn:
+                rep.setdefault("warnings", []).append(_gwarn)
+                print("WARNING: " + _gwarn, flush=True)
+        _ic["declared_source"] = cross["source"]
+        _ic["cross_check"] = cross
+        _ic["gates"] = "scan-noise (exact mesh did not tighten)" if _gates.get("exact_mesh_gate_ignored") else "unchanged"
+        _ic["source"] = cross["source"]
+        rep["mesh_source"] = cross["source"]
         rep["input_class"] = _ic
-        print(f"[input-class] {_ic['class']}: {_ic['reason']}; noise {_ic['noise_sigma_effective_mm']} mm "
-            f"({_nsrc}); gates {_ic['gates']} (rms<={_gates['rms_limit']:.4f}, p95<={_gates['p95_limit']:.4f})", flush=True)
+        if cross.get("warning"):
+            rep.setdefault("warnings", []).append(cross["warning"])
+            print("WARNING: " + cross["warning"], flush=True)
+        print(f"[input-class] classifier {_ic['class']}: {_ic['reason']}; declared source {cross['source']}; "
+              f"noise {_ic['noise_sigma_effective_mm']} mm ({_nsrc}); gates {_ic['gates']} "
+              f"(rms<={_gates['rms_limit']:.4f}, p95<={_gates['p95_limit']:.4f})", flush=True)
     except Exception as _e:  # noqa: BLE001
         rep["input_class"] = {"error": f"{type(_e).__name__}: {_e}"}
     accept_rms = _gates["rms_limit"]
     accept_p95 = _gates["p95_limit"]
     rep["accuracy"] = _gates
+    from .accuracy import stamp_gate
+    stamp_gate(rep, _gates)
 
     rep["stages"]["load_repair"] = asdict(mrep)
     rep["mesh"] = {"vertices": len(mesh.vertices), "faces": len(mesh.faces),
@@ -905,7 +921,6 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                         write_step(lres.shape, out_step)
                         rep["step"] = str(out_step)
                         rep["status"] = "ok"
-                        rep["end_reason"] = "ok"
                     elif accepted:
                         rep["status"] = "ok_no_output"
                     else:
@@ -916,7 +931,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                         rep["seconds"] = time.time() - t0
                         _stage(rep, "done")
                         if report_path:
-                            Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
+                            _save_report(rep, report_path)
                         return rep, lres.shape, mesh, [], np.zeros(len(mesh.faces), int)
                 else:
                     loft_info["reason"] = f"loft n_solids={nsol}"
@@ -933,7 +948,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         from . import impeller as I
         tp = time.time()
         try:
-            nb, pinfo = I.probe(mesh_recog)
+            nb, pinfo = I.probe(mesh)
         except Exception as ex:  # noqa: BLE001
             nb, pinfo = None, {"reason": f"probe exception: {type(ex).__name__}: {ex}"}
             _recogniser(rep, "impeller_probe", "failed", ex,
@@ -942,16 +957,10 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         if nb is not None:
             _stage(rep, "impeller")
             from .impeller_run import run_impeller
-            from .errors import BuilderFailed, RunCapExceeded, StageLimitExceeded
             rep_before = copy.deepcopy(rep)
             try:
-                rep, shape = run_impeller(mesh_recog, rep, pr, tol, accept_rms, accept_p95, out_step, deviation_ply,
-                                          preview_png, input_path, measurements, pr.notes, nb, pinfo,
-                                          scan_mesh=scan_mesh)
-            except (RunCapExceeded, StageLimitExceeded):
-                raise
-            except BuilderFailed as ex:
-                return _builder_failure(rep, report_path, t0, scan_mesh, ex)
+                rep, shape = run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step, deviation_ply,
+                                          preview_png, input_path, measurements, pr.notes, nb, pinfo)
             except Exception as ex:  # noqa: BLE001
                 rep = rep_before
                 _recogniser(rep, "impeller", "failed", ex, blades=nb,
@@ -967,7 +976,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                 rep["seconds"] = time.time() - t0
                 _stage(rep, "done")
                 if report_path:
-                    Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
+                    _save_report(rep, report_path)
                 return rep, shape, mesh, [], np.zeros(len(mesh.faces), int)
         else:
             why = pinfo.get("reason") or "probe found no N-fold blades"
@@ -982,18 +991,6 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     # rotor's helicoid flanks are then left out of segmentation (they are modelled by the sweep)
     _stage(rep, "gear_screw_detect")
     gear_spec = None
-    if pr.gears == "off":
-        try:
-            from . import gear as G
-            warned, winfo = G.probe_helical(mesh, tol)
-            msg = G.helical_teeth_warning(warned)
-            if msg:
-                rep.setdefault("warnings", []).append(msg)
-                rep["gear_warning"] = msg
-                rep["gear"] = {"detected": True, "used": False, "hand": getattr(warned, "hand", None),
-                               "teeth": getattr(warned, "teeth", None), "warning": msg}
-        except Exception as ex:  # noqa: BLE001
-            rep.setdefault("warnings", []).append(f"helical-tooth check skipped ({type(ex).__name__}: {ex})")
     if pr.gears != "off":
         from . import gear as G
         tg = time.time()
@@ -1018,44 +1015,25 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                               if screw_spec is not None else {"detected": False} | sinfo)
         rep["screw_rotor"]["seconds"] = round(time.time() - tg, 2)
     special = gear_spec is not None or screw_spec is not None
-    # 1.0.3 per-stage deadline: stop before segmentation if there isn't enough time left.
-    _seg_dl = _stage_deadline(pr, "segmentation")
-    if time_left() != float("inf") and time_left() < _seg_dl + 30.0:
-        rep["stages"]["segmentation"] = {"skipped": True,
-                                         "reason": f"not enough time left ({time_left():.0f}s < {_seg_dl:.0f}s limit + reserve)"}
-        rep["end_reason"] = "timed_out"
-        rep["failure"] = f"timed out before segmentation (stage limit {_seg_dl:.0f}s, {time_left():.0f}s left)"
-        rep["seconds"] = time.time() - t0
-        _stage(rep, "done")
-        if report_path:
-            Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
+    if _stop_for_stage_budget(rep, pr, "segmentation", report_path, t0):
         return rep, None, mesh, [], None
     _stage(rep, "segmentation")
-    try:
-        sp = SegParams(sharp_deg=pr.sharp_deg, tol=tol, strict_torus=bool(fst.get("cad_tessellation")))
-        ts = time.time()
-        if screw_spec is not None:
-            from .gear import cyl as _cyl
-            r_, _, z_ = _cyl(np.asarray(mesh.triangles_center), np.asarray(screw_spec.axis_point), np.asarray(screw_spec.axis_dir))
-            zone = (z_ > screw_spec.z_a - 0.3) & (z_ < screw_spec.z_b + 0.3) & (r_ > screw_spec.r_root - 0.5)
-            keep = np.flatnonzero(~zone)
-            sub = mesh.submesh([keep], append=True, repair=False)
-            regions, sub_labels, sinfo = segment(sub, sp, rng_seed=pr.seed)
-            labels = -np.ones(len(mesh.faces), int); labels[keep] = sub_labels
-            for r_reg in regions:
-                r_reg.faces = keep[r_reg.faces]
-            sinfo = sinfo | {"screw_zone_faces_not_segmented": int(zone.sum())}
-        else:
-            regions, labels, sinfo = segment(mesh, sp, rng_seed=pr.seed)
-        rep["stages"]["segmentation"] = sinfo | {"regions": len(regions), "seconds": time.time() - ts}
-    except Exception as ex:  # noqa: BLE001
-        rep["end_reason"] = "crashed"
-        rep["failure"] = f"segmentation crashed ({type(ex).__name__}: {ex}). No STEP written."
-        rep["seconds"] = time.time() - t0
-        _stage(rep, "done")
-        if report_path:
-            Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
-        return rep, None, mesh, [], None
+    sp = SegParams(sharp_deg=pr.sharp_deg, tol=tol, strict_torus=bool(fst.get("cad_tessellation")))
+    ts = time.time()
+    if screw_spec is not None:
+        from .gear import cyl as _cyl
+        r_, _, z_ = _cyl(np.asarray(mesh.triangles_center), np.asarray(screw_spec.axis_point), np.asarray(screw_spec.axis_dir))
+        zone = (z_ > screw_spec.z_a - 0.3) & (z_ < screw_spec.z_b + 0.3) & (r_ > screw_spec.r_root - 0.5)
+        keep = np.flatnonzero(~zone)
+        sub = mesh.submesh([keep], append=True, repair=False)
+        regions, sub_labels, sinfo = segment(sub, sp, rng_seed=pr.seed)
+        labels = -np.ones(len(mesh.faces), int); labels[keep] = sub_labels
+        for r_reg in regions:
+            r_reg.faces = keep[r_reg.faces]
+        sinfo = sinfo | {"screw_zone_faces_not_segmented": int(zone.sum())}
+    else:
+        regions, labels, sinfo = segment(mesh, sp, rng_seed=pr.seed)
+    rep["stages"]["segmentation"] = sinfo | {"regions": len(regions), "seconds": time.time() - ts}
     _stage(rep, "coaxial_refit")
     g = MeshGraph(mesh)
     from .coaxial import coaxial_refit
@@ -1206,17 +1184,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         rep.setdefault("warnings", []).append(f"bearing/seal recognition failed: {type(ex).__name__}: {ex}")
         _recogniser(rep, "bearing_seal", "failed", ex)
 
-    # 1.0.3 per-stage deadline: stop before build if there isn't enough time left.
-    _build_dl = _stage_deadline(pr, "build")
-    if time_left() != float("inf") and time_left() < _build_dl + 30.0:
-        rep["stages"]["build"] = {"skipped": True,
-                                  "reason": f"not enough time left ({time_left():.0f}s < {_build_dl:.0f}s limit + reserve)"}
-        rep["end_reason"] = "timed_out"
-        rep["failure"] = f"timed out before build (stage limit {_build_dl:.0f}s, {time_left():.0f}s left)"
-        rep["seconds"] = time.time() - t0
-        _stage(rep, "done")
-        if report_path:
-            Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
+    if _stop_for_stage_budget(rep, pr, "build", report_path, t0):
         return rep, None, mesh, regions, labels
     _stage(rep, "build")
     # build
@@ -1232,6 +1200,68 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     attempts = []
     b = None
     tb = time.time()
+    if pr.builder == "turned":
+        from .turned import TurnedError, build_turned
+        try:
+            shape, info = build_turned(mesh, fillets=getattr(pr, "fillets", "off"))
+            b = _TurnedResult(shape, info)
+            attempts.append(b.to_json())
+            if info.get("fillets"):
+                rep["fillets"] = info["fillets"]
+        except TurnedError as exc:
+            rep["turned_error"] = str(exc)
+            rep.setdefault("warnings", []).append(str(exc))
+            b = None
+        if not (b is not None and b.ok):
+            pr = copy.copy(pr)
+            pr.builder = "auto"
+            b = None
+    if pr.builder == "prismatic":
+        from .prismatic import PrismaticError, build_prismatic, plan_prismatic
+        try:
+            rep["build_plan"] = plan_prismatic(mesh)
+        except ValueError as exc:
+            rep["build_plan"] = {"prismatic": False, "error": str(exc), "features": [], "steps": [], "patterns": []}
+            rep["prismatic_error"] = str(exc)
+        else:
+            if not rep["build_plan"].get("prismatic"):
+                rep["prismatic_error"] = rep["build_plan"].get("error") or "This part is not prismatic."
+            else:
+                try:
+                    b = build_prismatic(mesh, tol)
+                    if getattr(pr, "fillets", "off") == "ladder" and getattr(b, "shape", None) is not None:
+                        from .fillet_ladder import apply_ladder
+                        try:
+                            filleted, fillet_report = apply_ladder(b.shape, mesh, "ladder")
+                            if filleted is not None:
+                                b.shape = filleted
+                            rep["fillets"] = fillet_report
+                        except Exception as exc:  # noqa: BLE001
+                            rep["fillets"] = {"error": f"{type(exc).__name__}: {exc}", "chains": [],
+                                              "totals": {"chains": 0, "applied": 0, "reduced": 0, "skipped": 0, "timed_out": 0}}
+                            rep.setdefault("warnings", []).append(
+                                f"fillet ladder failed ({rep['fillets']['error']}). The unfilleted solid was kept.")
+                    attempts.append(b.to_json())
+                except PrismaticError as exc:
+                    rep["prismatic_error"] = str(exc)
+                    b = None
+        if not (b is not None and b.ok):
+            message = rep.get("prismatic_error") or "prismatic build failed"
+            rep["prismatic_error"] = message
+            rep.setdefault("warnings", []).append(message + " The existing auto path will be used.")
+            pr = copy.copy(pr)
+            pr.builder = "auto"
+            b = None
+    if pr.builder == "split_and_keep":
+        pieces = mesh.split(only_watertight=False) if hasattr(mesh, "split") else [mesh]
+        rep["split_and_keep"] = {
+            "components": int(len(pieces)),
+            "path": "local_trim",
+            "note": "local_trim stays the construction and auto stays the default. "
+                    "A single body uses that path. The flag is opt-in.",
+        }
+        pr = copy.copy(pr)
+        pr.builder = "auto"
     if pr.builder in ("auto", "extrude") and not special:
         # 2.5D parts (plates, printed brackets): straight prisms of the mesh cross-section, lines + arcs
         from .extrude import build_extrusion, prismatic_axis
@@ -1257,7 +1287,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         tot_area = float(sum(r.area for r in regions))
         thread_ids = {s_["region"] for s_ in thread_specs if s_.get("region") is not None}
         for _round in range(pr.drop_faceless_rounds if pr.consolidate else 0):
-            if b is not None and getattr(b, "ok", False) and getattr(b, "shape", None) is not None:
+            if b.ok:
                 break
             bad = set(attempts[-1].get("regions_without_piece") or [])
             drop = [r for r in regions if r.id in bad and r.id not in thread_ids
@@ -1347,29 +1377,6 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         except Exception as ex:  # noqa: BLE001
             rep["rim_slots"] = {"error": f"{type(ex).__name__}: {ex}"}
     rep["stages"]["build"] = final | {"attempts": attempts, "seconds": time.time() - tb}
-
-    # A failed analytic build is a named failure. A recovered solid still has to pass the deviation
-    # gate. An approximate ladder result is not a silent hull and is not a pass.
-    if b is None or not getattr(b, "ok", False):
-        _ladder_ok, _ladder_shape, _ladder_approx, _ladder_reason = _shell_closing_ladder(
-            mesh, regions, labels, tol, pr
-        )
-        if _ladder_ok and _ladder_shape is not None and not _ladder_approx:
-            from types import SimpleNamespace
-            b = SimpleNamespace(ok=True, shape=_ladder_shape, method="shell_closing_ladder",
-                                reason=_ladder_reason, profile=None, axis_point=None, axis_dir=None,
-                                fill_artifacts=[])
-            rep["stages"]["build"] = {
-                "method": "shell_closing_ladder",
-                "ok": True,
-                "attempts": attempts,
-                "ladder_reason": _ladder_reason,
-                "seconds": time.time() - tb,
-            }
-            rep.setdefault("warnings", []).append(_ladder_reason)
-        else:
-            rep.setdefault("warnings", []).append(_ladder_reason)
-
     _stage(rep, "deviation")
     # facet sag: distance of mesh face centroids to their region's surface (chordal error of the
     # tessellation + noise); solid->mesh distances include it, so it widens that acceptance limit
@@ -1381,10 +1388,13 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             sags.append(np.abs(F.signed_distance(r.primitive, cent[fr])))
     sag95 = float(np.percentile(np.concatenate(sags), 95)) if sags else 0.0
     per_region_dev = {}
-    built = b is not None and getattr(b, "ok", False) and getattr(b, "shape", None) is not None
-    if built:
+    if b.ok:
         ts = time.time()
         exf = thread_faces.copy()
+        ring_v = CURRENT.get("backface_ring_mask")
+        if ring_v is not None and len(ring_v) == len(mesh.vertices) and np.any(ring_v):
+            exf = exf | np.asarray(ring_v, bool)[np.asarray(mesh.faces)].all(1)
+            rep["deviation_note_backface_ring"] = (rep.get("backface_ring") or {}).get("line")
         n_fill = 0
         if fill_faces is not None and len(fill_faces):
             n_fill = int(len(fill_faces))
@@ -1392,7 +1402,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         # helical rotor sweeps (long multi-turn B-spline faces) tessellate to tens of millions of
         # triangles at 2 um; 10 um sag is still far below tol and the measured sag widens the gate
         dkw = {"lin": 0.01, "ang": 0.1} if screw_spec is not None else {}
-        dev, per_region_dev, dv, face_dev, solid_mesh = deviation(mesh, b.shape, labels,
+        dev, per_region_dev, dv, face_dev, solid_mesh = _deviation(mesh, b.shape, labels,
                                                                   exclude_faces=exf if exf.any() else None, **dkw)
         # rotor balance planes: local material-removal cuts are not design geometry; the solid is
         # built to the nominal surfaces, the cuts are listed and kept out of the deviation gate
@@ -1412,7 +1422,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                     if bal_faces.any():
                         n_bal = int(bal_faces.sum())
                         exf |= bal_faces
-                        dev, per_region_dev, dv, face_dev, solid_mesh = deviation(mesh, b.shape, labels, exclude_faces=exf, **dkw)
+                        dev, per_region_dev, dv, face_dev, solid_mesh = _deviation(mesh, b.shape, labels, exclude_faces=exf, **dkw)
                 except Exception as ex:  # noqa: BLE001
                     rep["balance_cuts"] = {"error": f"{type(ex).__name__}: {ex}"}
         # internal scan faces (capture caps) of a solid turned part: scan-only test, excluded and listed
@@ -1424,7 +1434,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             if caps.any():
                 n_caps = int(caps.sum())
                 exf |= caps
-                dev, per_region_dev, dv, face_dev, solid_mesh = deviation(mesh, b.shape, labels, exclude_faces=exf, **dkw)
+                dev, per_region_dev, dv, face_dev, solid_mesh = _deviation(mesh, b.shape, labels, exclude_faces=exf, **dkw)
         n_gear_tip = 0
         gear_zm = None
         if gear_spec is not None:
@@ -1437,7 +1447,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                 n_gear_tip = int(tip_f.sum())
                 if n_gear_tip:
                     exf = exf | tip_f
-                    dev, per_region_dev, dv, face_dev, solid_mesh = deviation(
+                    dev, per_region_dev, dv, face_dev, solid_mesh = _deviation(
                         mesh, b.shape, labels, exclude_faces=exf, **dkw)
             ev = np.zeros(len(mesh.vertices), bool)
             ev[mesh.faces[exf].ravel()] = True
@@ -1463,6 +1473,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         if use_cov:
             s2m = dev["solid_to_mesh_scanned"]
         lim_s2m = accept_p95 + sag95
+        class_rms, class_p95 = float(accept_rms), float(accept_p95)
         accepted = vd["rms"] <= accept_rms and vd["p95"] <= accept_p95 and s2m["p95"] <= lim_s2m
         gear_gate_note = ""
         # Involute gear solids: mid-flank must meet the noise gate; the hub/rest of the scan is
@@ -1498,6 +1509,11 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                       + gear_gate_note),
             "rms_limit": accept_rms, "p95_limit": accept_p95, "solid_to_mesh_p95_limit": lim_s2m,
             "facet_sag_p95": sag95, "passed": accepted}
+        from .acceptance import annotate_acceptance
+        annotate_acceptance(rep["deviation"]["acceptance"], accepted=bool(accepted),
+                            rms=float(vd["rms"]), p95=float(vd["p95"]),
+                            class_rms=class_rms, class_p95=class_p95,
+                            rule=rep["deviation"]["acceptance"]["basis"])
         try:
             from .metrology_spec import engine_verdict
             _ev = np.zeros(len(mesh.vertices), bool)
@@ -1517,22 +1533,86 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                         rep["deviation"]["acceptance"]["basis"] = basis + "; connected |d| > 2 mm regions excluded"
             if ex2.get("over_5pct_total") or ex2.get("over_5pct"):
                 rep.setdefault("warnings", []).append(ex2.get("over_5pct_flag") or "excluded over 5 % of the scan")
+            annotate_acceptance(rep["deviation"]["acceptance"], accepted=bool(accepted),
+                                rms=float((vd or {}).get("rms", 0.0)), p95=float((vd or {}).get("p95", 0.0)),
+                                class_rms=class_rms, class_p95=class_p95,
+                                rule=rep["deviation"]["acceptance"].get("basis") or "")
             rep["verdict"] = engine_verdict(dv, _ev, accepted,
-                                            "engine acceptance gate: " + rep["deviation"]["acceptance"]["basis"],
-                                            accuracy=(rep.get("accuracy") or {}).get("class"))
+                                            "engine acceptance gate: " + rep["deviation"]["acceptance"]["basis"])
+            if isinstance(rep.get("verdict"), dict):
+                rep["verdict"]["plain"] = rep["deviation"]["acceptance"].get("summary")
         except Exception as _e:  # noqa: BLE001
             rep["verdict"] = {"error": f"{type(_e).__name__}: {_e}"}
         try:
             from .support_gate import solid_to_scan, merge_into_verdict
-            rep["deviation"]["solid_to_scan_gate"] = solid_to_scan(mesh, solid_mesh, excluded_vertices=_ev if "_ev" in dir() else None)
+            he_zones = []
+            bore_m = (measurements or {}).get("bore_d") if measurements else None
+            ax = _rotor_axis(b, regions) if bore_m else None
+            if bore_m and ax is not None:
+                he_zones.append({"type": "cyl", "point": [float(x) for x in np.asarray(ax[0], float)],
+                                 "dir": [float(x) for x in np.asarray(ax[1], float)],
+                                 "r": 0.5 * float(bore_m) + 0.1,
+                                 "reason": "hand-entered feature", "kind": "bore"})
+            rep["deviation"]["solid_to_scan_gate"] = solid_to_scan(
+                mesh, solid_mesh, excluded_vertices=_ev if "_ev" in dir() else None, ignore_zones=he_zones)
             merge_into_verdict(rep.get("verdict"), rep["deviation"]["solid_to_scan_gate"])
+            from .support_gate import attach_missing_material
+            attach_missing_material(rep, rep["deviation"]["solid_to_scan_gate"])
         except Exception as _e:  # noqa: BLE001
             rep["deviation"]["solid_to_scan_gate"] = {"error": f"{type(_e).__name__}: {_e}"}
+            from .support_gate import attach_missing_material
+            attach_missing_material(rep, None)
+        try:
+            from .exclusions import publish as _publish_exclusions
+            _publish_exclusions(rep, len(mesh.vertices), caps={
+                "depth_mm": getattr(pr, "balance_depth_cap_mm", 5.0),
+                "area_mm2": getattr(pr, "balance_area_cap_mm2", 2500.0)})
+        except Exception as _e:  # noqa: BLE001
+            rep.setdefault("warnings", []).append(f"shared exclusion tally skipped ({type(_e).__name__}: {_e})")
+        from .accuracy import hold_class_limit
+        _rms_now = float((vd or {}).get("rms", 0.0) if isinstance(vd, dict) else 0.0)
+        _p95_now = float((vd or {}).get("p95", 0.0) if isinstance(vd, dict) else 0.0)
+        _held = hold_class_limit(bool(accepted), _rms_now, _p95_now, class_rms, class_p95)
+        if not _held:
+            accepted = False
+            rep["deviation"]["acceptance"]["passed"] = False
+            if _rms_now > class_rms + 1e-9 or _p95_now > class_p95 + 1e-9:
+                rep["deviation"]["acceptance"]["secondary_override_blocked"] = (
+                    "fixed class limit; blade-scatter and other secondary rules cannot accept a miss")
+                rep["deviation"]["acceptance"]["rms_limit"] = class_rms
+                rep["deviation"]["acceptance"]["p95_limit"] = class_p95
+            annotate_acceptance(rep["deviation"]["acceptance"], accepted=False,
+                                rms=_rms_now, p95=_p95_now,
+                                class_rms=class_rms, class_p95=class_p95,
+                                rule=rep["deviation"]["acceptance"].get("basis") or "")
+            if isinstance(rep.get("verdict"), dict):
+                rep["verdict"]["plain"] = rep["deviation"]["acceptance"].get("summary")
+        stamp_gate(rep.get("deviation", {}).get("acceptance") or {}, rep.get("accuracy") or {})
+        if isinstance(rep.get("verdict"), dict):
+            stamp_gate(rep["verdict"], rep.get("accuracy") or {})
+        if b is not None and getattr(b, "shape", None) is not None:
+            try:
+                from .solid_check import assess_shape
+                rec = assess_shape(b.shape)
+                stage = rep["stages"].get("build") or {}
+                stage["n_solids"] = rec["n_solids"]
+                stage["closed"] = rec["closed"]
+                stage["valid_solid"] = rec["valid_solid"]
+                stage["brepcheck_valid"] = rec["brepcheck_valid"]
+                rep["stages"]["build"] = stage
+                print(f"[solid] solids={rec['n_solids']} valid_solid={rec['valid_solid']}", flush=True)
+            except Exception as _e:  # noqa: BLE001
+                stage = rep.setdefault("stages", {}).get("build") or {}
+                stage["n_solids"] = 0 if stage.get("n_solids") is None else stage.get("n_solids")
+                stage["valid_solid"] = False
+                stage["solid_check_error"] = f"{type(_e).__name__}: {_e}"
+                print(f"[solid] solids={stage['n_solids']} valid_solid=False", flush=True)
         unassigned = labels < 0
         if unassigned.any():
             rep["deviation"]["unassigned_faces_max_dev"] = float(face_dev[unassigned].max())
-        if deviation_ply:
-            vmax = save_deviation_ply(mesh, dv, deviation_ply)
+        _, dv, ply_mesh = _full_resolution_gate(mesh, b.shape, rep["deviation"], dv, dkw)
+        if deviation_ply and dv is not None:
+            vmax = save_deviation_ply(ply_mesh, dv, deviation_ply)
             rep["deviation_map"] = {"path": str(deviation_ply), "color_range_mm": [-vmax, vmax]}
         if accepted and out_step:
             write_step(b.shape, out_step)
@@ -1546,43 +1626,40 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                     rep["bearing"]["envelope"] = {"error": f"{type(ex).__name__}: {ex}"}
         elif not accepted:
             rep["status"] = "failed"
-            rep["end_reason"] = "gate_rejected"
+            rep["end_reason"] = "rejected_by_gate"
             rep["failure"] = ("solid is valid but deviates from the mesh beyond acceptance limits; "
                               "STEP not written (likely missing/incorrect surfaces)")
         else:
             rep["status"] = "ok_no_output"
+            rep["end_reason"] = "ok"
     else:
         why = "; ".join(f"{a.get('method', 'local_trim')}: {a.get('reason')}" for a in attempts if not a.get("ok"))
-        features = [a.get("reason") for a in attempts if not a.get("ok") and a.get("reason")]
-        if b is not None and getattr(b, "reason", None):
-            features.append(str(b.reason))
-        builder = getattr(b, "method", None) or "build"
-        rep["builder_failure"] = {"stage": "build", "builder": builder, "recogniser": None,
-                                  "features": features}
-        rep["end_reason"] = "builder_failed"
-        rep["status"] = "failed"
-        feat = "; ".join(str(x) for x in features) or "unspecified"
-        rep["failure"] = (f"builder failed in stage 'build' ({builder}): {why or 'no solid'}. "
-                          f"Features not placed: {feat}. No STEP written.")
-        if getattr(pr, "allow_approx", False) and out_step:
-            from .hull import write_approx_hull
+        approx = None
+        if out_step and mesh is not None:
             try:
-                path = write_approx_hull(mesh, out_step)
-            except Exception as ex:  # noqa: BLE001
-                rep.setdefault("warnings", []).append(f"approx hull not written ({type(ex).__name__}: {ex})")
-            else:
-                rep["step"] = str(path)
-                rep["end_reason"] = "approx_hull"
-                rep["label"] = "LOW ACCURACY"
-                rep["status"] = "failed"
-                rep["approx_hull"] = {"path": str(path), "label": "LOW ACCURACY", "passes": False}
-                rep["failure"] = rep["failure"] + " Convex hull written with the LOW ACCURACY label; it does not pass."
+                from .approx import write_approx
+                approx = write_approx(mesh, out_step)
+            except Exception as exc:  # noqa: BLE001
+                rep["approx_error"] = f"{type(exc).__name__}: {exc}"
+        if approx:
+            rep["status"] = "ok_approx"
+            rep["end_reason"] = "ok"
+            rep["step"] = approx["path"]
+            rep["approximate"] = approx
+            rep["verdict"] = {"result": "LOW ACCURACY", "passed": False, "label": "LOW ACCURACY",
+                              "rule": approx["warning"]}
+            rep["failure"] = None
+            rep.setdefault("warnings", []).append(
+                "LOW ACCURACY: builders failed, so an approximate hull was written. This is not a PASS.")
+        else:
+            rep["end_reason"] = "crashed"
+            rep["failure"] = f"analytic solid construction failed ({why or (b.reason if b else '')}). No STEP written."
 
     _stage(rep, "preview")
     if preview_png:
         from .render import render_preview
         try:
-            render_preview(mesh, labels, solid_mesh if built else None, dv if built else None, preview_png,
+            render_preview(mesh, labels, solid_mesh if b.ok else None, dv if b.ok else None, preview_png,
                            title=f"{Path(str(input_path)).name}  status={rep['status']}")
             rep["preview_png"] = str(preview_png)
         except MemoryError as e:   # the preview is not the product: say so, keep the report
@@ -1610,8 +1687,8 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     rep["seconds"] = time.time() - t0
     _stage(rep, "done")
     if report_path:
-        Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
-    return rep, (b.shape if built else None), mesh, regions, labels
+        _save_report(rep, report_path)
+    return rep, (b.shape if b.ok else None), mesh, regions, labels
 
 
 def _vstats(d):

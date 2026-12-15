@@ -408,10 +408,9 @@ def t_at_r_wide(sp, r0, ta, tb, frac=0.15):
     tip data stops at r 110.7 with a -2.2 end slope, so the extension never reaches the 119 mm rim).
     Returns (t, curve): the curve the t belongs to (the widened one on fallback; the caller must build on it,
     the original curve evaluated at that t lies elsewhere)."""
-    from .errors import BuilderFailed
     try:
         return t_at_r(sp, r0, ta, tb), sp
-    except (ValueError, BuilderFailed):
+    except ValueError:
         if not isinstance(sp, _Ext1):
             raise
         w = frac * (sp.t1 - sp.t0)
@@ -420,20 +419,7 @@ def t_at_r_wide(sp, r0, ta, tb, frac=0.15):
 
 
 def t_at_r(sp, r0, ta, tb):
-    """t where the meridional curve reaches radius r0. A miss is a named builder failure, not a crash."""
-    try:
-        return _root(lambda t: float(sp(t) + t) / 2 - r0, ta, tb)
-    except ValueError as ex:
-        if "no crossing" not in str(ex):
-            raise
-        from .errors import BuilderFailed
-        raise BuilderFailed(
-            "splitter impeller: no crossing in t_at_r",
-            stage="impeller",
-            builder="impeller.t_at_r",
-            features=["splitter meridional crossing"],
-            recogniser="impeller",
-        ) from ex
+    return _root(lambda t: float(sp(t) + t) / 2 - r0, ta, tb)
 
 
 def _fill_cells(Zc, good):
@@ -1477,11 +1463,14 @@ def _splitter_region(spec, p_split, vr=(-0.3, 1.3), n=60):
     return _region_beyond_line(spec.frame, np.c_[R, Z], spec.r_te + 20.0, z_low)
 
 
-def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=True, floor=True, floor_delta=0.4):
+def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=True, floor=True, floor_delta=0.4,
+          fuse_bench=False, fuse_fast=False):
     """Hub (revolved profile) + N blades (slab trimmed to the blade envelope, patterned), fused into one
     solid.  Returns (shape, info)."""
     import time
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Fuse
+    from .fuse_profile import FuseProfile, bench_enabled, bench_fuse
+    fuse_prof = FuseProfile()
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
     from OCP.gp import gp_Trsf, gp_Ax1, gp_Dir
     from OCP.TopoDS import TopoDS_Compound
@@ -1557,7 +1546,7 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
     fslab = None
     if use_floor:
         fs = floor_slab(spec, floor_delta)
-        fslab = BRepAlgoAPI_Common(fs, env).Shape()
+        fslab = fuse_prof.call("common_floor_envelope", lambda: BRepAlgoAPI_Common(fs, env).Shape())
         log(f"[impeller] floor slab ({time.time() - t0:.1f}s) vol {U_volume(fslab):.1f}")
     ax = gp_Ax1(_P(F.a0), gp_Dir(*map(float, F.u)))
 
@@ -1572,7 +1561,7 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
     if fslab is not None:
         # staged: the floor slabs first (they do not touch each other), then the blades (one compound
         # with overlapping blades and floors does not fuse correctly)
-        hf = BRepAlgoAPI_Fuse(hub, pattern(fslab)).Shape()
+        hf = fuse_prof.call("fuse_hub_floors", lambda: BRepAlgoAPI_Fuse(hub, pattern(fslab)).Shape())
         log(f"[impeller] hub + floors ({time.time() - t0:.1f}s) valid={one_valid(hf)}")
         if one_valid(hf):
             base = hf
@@ -1612,10 +1601,19 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
         log(f"[impeller] splitter build: {fam['n_full']} full + {fam['n_splitter']} splitter, p_split {fam['p_split']}")
     else:
         blades = pattern(blade)
-    fu = BRepAlgoAPI_Fuse(base, blades)
-    fu.Build()
-    shape = fu.Shape()
+    def _fuse_base_blades():
+        # Default stays one classic BRepAlgoAPI_Fuse(base, blades). --fuse-fast is opt-in.
+        if fuse_fast:
+            from .fuse_fast import fuse_shapes
+            shape_f, how = fuse_shapes(base, blades, fast=True)
+        else:
+            shape_f = BRepAlgoAPI_Fuse(base, blades).Shape()
+            how = "classic"
+        spec.info["fuse_fast"] = {"requested": bool(fuse_fast), "used": how}
+        return shape_f
+    shape = fuse_prof.call("fuse_base_blades", _fuse_base_blades)
     log(f"[impeller] fused ({time.time() - t0:.1f}s) valid={BRepCheck_Analyzer(shape).IsValid()}")
+    log("[impeller] fuse profile\n" + fuse_prof.format_table())
     spec.info["fuse_valid_before_unify"] = bool(BRepCheck_Analyzer(shape).IsValid())
     if unify:
       try:
@@ -1629,7 +1627,30 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
             "front_face": {"z": zf, "r_outer": r_f}, "rim_hub_z": z_te, "bore_d": bore_d,
             "le_round": le_info, "splitter": split_info, "floor": ({"delta": floor_delta, "slab_volume": U.volume(fslab), "h_range": spec.floor.get("h_range")}
                                            if fslab is not None else None),
-            "seconds": round(time.time() - t0, 1)}
+            "seconds": round(time.time() - t0, 1),
+            "fuse_profile": fuse_prof.table()}
+    try:
+        from .solid_check import assess_shape
+        rec = assess_shape(shape)
+        info["n_solids"] = rec["n_solids"]
+        info["closed"] = rec["closed"]
+        info["valid_solid"] = rec["valid_solid"]
+        info["valid"] = rec["brepcheck_valid"]
+    except Exception as ex:  # noqa: BLE001
+        info["n_solids"] = 0 if info.get("n_solids") is None else info["n_solids"]
+        info["closed"] = bool(info.get("valid"))
+        info["valid_solid"] = bool(info.get("valid") and info.get("n_solids") == 1 and info["closed"])
+        info["solid_check_error"] = f"{type(ex).__name__}: {ex}"
+    log(f"[impeller] solids={info['n_solids']} valid_solid={info['valid_solid']} brepcheck={info['valid']}")
+    if bench_enabled(fuse_bench):
+        try:
+            info["fuse_bench"] = bench_fuse(base, blades)
+            log("[impeller] fuse bench (discarded; default solid unchanged): "
+                + ", ".join(f"{r['variant']} {r['seconds']:.3f}s" for r in info["fuse_bench"]["variants"]))
+        except Exception as ex:  # noqa: BLE001
+            info["fuse_bench"] = {"ran": False, "error": f"{type(ex).__name__}: {ex}"}
+    else:
+        info["fuse_bench"] = {"ran": False, "reason": "off by default"}
     return shape, info
 
 

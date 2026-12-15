@@ -82,7 +82,35 @@ SPEC_V2["alignment"] = {
             "by the pose by design; only the remaining blade-to-blade scatter is left in the deviation",
 }
 
-SPECS = {"v1": SPEC_V1, "v2": SPEC_V2}
+# ---- spec v3 (MeshSolid 2.0.1): alignment stays v2. Exclusions, volume, support and valid_solid change.
+SPEC_V3 = _copy.deepcopy(SPEC_V2)
+SPEC_V3["spec_version"] = "v3"
+SPEC_V3["exclusions"] = {
+    "rule": "named exclusions, with balance cuts on their own line. Balance cuts use a depth cap and a "
+            "total-area cap and are NOT counted in the general 5 % exclusion cap. The engine and Metrology "
+            "share meshsolid.exclusions.apply_policy.",
+    "general_cap_pct": 5.0,
+    "balance_cuts": {
+        "depth_cap_mm": 5.0,
+        "area_cap_mm2": 2500.0,
+        "counted_in_general_cap": False,
+    },
+    "pct_excluded_basis": "general named exclusions / all scan vertices x 100. Accepted balance cuts are "
+                          "left out of the deviation and out of this percentage.",
+    "default_zone_tags": [],
+}
+SPEC_V3["volume"] = {
+    "error_pct": "100 * (V_solid - (V_mesh - V_hand_entered)) / |V_mesh - V_hand_entered|. "
+                 "A hand-entered feature such as the design bore is subtracted from the mesh volume.",
+}
+SPEC_V3["support"] = {
+    "rule": "solid samples that lie on a hand-entered feature (the design bore) are ignored, so that "
+            "feature cannot fail the solid-to-scan support check",
+}
+SPEC_V3["valid_solid"] = {
+    "rule": "exactly 1 closed solid that passes BRepCheck_Analyzer. The solid count is always logged.",
+}
+SPECS = {"v1": SPEC_V1, "v2": SPEC_V2, "v3": SPEC_V3}
 
 
 def spec_hash(spec=None):
@@ -95,14 +123,32 @@ def _q(a, p):
     return float(np.percentile(a, p)) if a.size else float("nan")
 
 
-def metrics(dv, excluded, beyond_cap, tol=None):
-    """Spec-v1 numbers from per-vertex signed deviations.
+def metrics(dv, excluded, beyond_cap, tol=None, balance_excluded=None, user_excluded=None,
+            zone_excluded=None, ring_excluded=None):
+    """Spec numbers from per-vertex signed deviations.
 
     dv: signed deviation per scan vertex (mm). excluded: bool mask of vertices removed by a NAMED reason
-    (not the cap). beyond_cap: bool mask of |d| > cap among the inspected. Returns a flat dict."""
+    (not the cap). beyond_cap: bool mask of |d| > cap among the inspected. balance_excluded: vertices that
+    are balance cuts. user_excluded: faces the user selected. zone_excluded: a whole geometric zone the
+    user asked to drop. All three stay out of the inspected set and out of pct_excluded (spec v3)."""
     tol = float(SPEC["pass"]["tol_mm"] if tol is None else tol)
     dv = np.asarray(dv, float)
     excluded = np.asarray(excluded, bool)
+    n = len(dv)
+
+    def _mask(src):
+        if src is None:
+            return np.zeros(n, bool)
+        arr = np.asarray(src, bool)
+        if arr.shape != (n,):
+            raise ValueError(f"exclusion mask has shape {arr.shape}, scan has {n} vertices")
+        return arr
+
+    bal = _mask(balance_excluded)
+    user = _mask(user_excluded)
+    zone = _mask(zone_excluded)
+    ring = _mask(ring_excluded)
+    excluded = excluded | bal | user | zone | ring
     beyond_cap = np.asarray(beyond_cap, bool) & ~excluded
     insp = ~excluded
     d = dv[insp]
@@ -112,9 +158,18 @@ def metrics(dv, excluded, beyond_cap, tol=None):
     n_cap = int(beyond_cap.sum())
     kept = insp & ~beyond_cap
     dk = dv[kept]
+    general = excluded & ~bal & ~user & ~zone & ~ring
     out = {
-        "n_scan": n_scan, "n_inspected": n_insp, "n_excluded": int(excluded.sum()),
-        "pct_excluded": round(100.0 * float(excluded.sum()) / max(n_scan, 1), 4),
+        "n_scan": n_scan, "n_inspected": n_insp, "n_excluded": int(general.sum()),
+        "n_balance_cuts": int((excluded & bal).sum()),
+        "n_user_face": int((excluded & user).sum()),
+        "n_zone_excluded": int((excluded & zone).sum()),
+        "n_backface_ring": int((excluded & ring).sum()),
+        "pct_excluded": round(100.0 * float(general.sum()) / max(n_scan, 1), 4),
+        "pct_balance_cuts": round(100.0 * float((excluded & bal).sum()) / max(n_scan, 1), 4),
+        "pct_user_face": round(100.0 * float((excluded & user).sum()) / max(n_scan, 1), 4),
+        "pct_zone_excluded": round(100.0 * float((excluded & zone).sum()) / max(n_scan, 1), 4),
+        "pct_backface_ring": round(100.0 * float((excluded & ring).sum()) / max(n_scan, 1), 4),
         "capped_count": n_cap, "pct_capped": round(100.0 * n_cap / max(n_insp, 1), 4),
         "rms_uncapped": round(float(np.sqrt(np.mean(d * d))), 5) if d.size else None,
         "mean_signed": round(float(np.mean(d)), 5) if d.size else None,
@@ -134,33 +189,11 @@ def metrics(dv, excluded, beyond_cap, tol=None):
     return out
 
 
-# Class rms limits used by the verdict only. The 0.03 mm scan_noise target in SPEC["pass"]["target"]
-# stays the noise target; it is not the verdict check.
-CLASS_RMS_MM = {
-    "machined": 0.020,
-    "printed": 0.050,
-    "organic": 0.100,
-    "rough_scan": 0.250,
-}
-
-
-def class_rms_limit(accuracy):
-    """Rms limit (mm) for the named accuracy class. Unknown or missing class uses machined."""
-    if accuracy is None or accuracy == "":
-        return CLASS_RMS_MM["machined"]
-    key = str(accuracy).strip().lower()
-    aliases = {"print": "printed", "fdm": "printed", "sla": "printed", "rough": "rough_scan",
-               "handheld": "rough_scan", "impeller": "organic", "freeform": "organic"}
-    key = aliases.get(key, key)
-    return CLASS_RMS_MM.get(key, CLASS_RMS_MM["machined"])
-
-
-def verdict(m, legacy_within_pct=None, accept_pct=95.0, spec=None, accuracy=None):
+def verdict(m, legacy_within_pct=None, accept_pct=95.0, spec=None):
     """Honest verdict from spec-v1/v2 metrics `m` (see metrics), next to the 1.0.1 engine-limit result.
 
-    target:       PASS only when rms is within the class rms limit AND pass_pct_v1 >= 90 % (beyond-cap
-                  points count as failures) AND pct_excluded <= 5 %. The class limit replaces the old
-                  rms_uncapped <= 0.03 mm check. 0.03 mm remains the scan_noise target in SPEC.
+    target:       PASS only when rms_uncapped <= 0.03 mm AND pass_pct_v1 >= 90 % (beyond-cap points count as
+                  failures) AND pct_excluded <= 5 %.
     engine_limit: the old rule, >= accept_pct % of the inspected vertices within the band with beyond-cap points
                   dropped (legacy_within_pct). A PASS is REFUSED when more than 5 % of the scan was excluded.
     Every PASS label carries the exclusion %, so a PASS that rests on excluded data is visible."""
@@ -170,12 +203,9 @@ def verdict(m, legacy_within_pct=None, accept_pct=95.0, spec=None, accuracy=None
     ex = float(m.get("pct_excluded") or 0.0)
     rms = m.get("rms_uncapped")
     pv1 = m.get("pass_pct_v1")
-    rms_limit = class_rms_limit(accuracy)
-    cls = accuracy or "machined"
     checks = [
-        {"name": "class_rms", "value": rms, "limit": rms_limit, "op": "<=",
-         "ok": rms is not None and rms <= rms_limit,
-         "text": f"rms <= {rms_limit:g} mm ({cls} class)"},
+        {"name": "rms_uncapped", "value": rms, "limit": t["rms_mm"], "op": "<=",
+         "ok": rms is not None and rms <= t["rms_mm"], "text": f"rms (uncapped) <= {t['rms_mm']:g} mm"},
         {"name": "pass_pct_v1", "value": pv1, "limit": t["pass_pct_v1"], "op": ">=",
          "ok": pv1 is not None and pv1 >= t["pass_pct_v1"],
          "text": f">= {t['pass_pct_v1']:g} % within ±{tol:g} mm (beyond-cap points count as failures)"},
@@ -185,9 +215,8 @@ def verdict(m, legacy_within_pct=None, accept_pct=95.0, spec=None, accuracy=None
     ok = all(c["ok"] for c in checks)
     failed = [c["name"] for c in checks if not c["ok"]]
     tgt = {"result": "PASS" if ok else "FAIL", "pct_excluded": round(ex, 3), "checks": checks, "failed": failed,
-           "rule": f"rms <= {rms_limit:g} mm ({cls} class), >= {t['pass_pct_v1']:g} % within ±{tol:g} mm with "
-                   f"beyond-cap points as failures, <= {t['max_pct_excluded']:g} % excluded",
-           "accuracy_class": cls, "class_rms_mm": rms_limit,
+           "rule": f"rms <= {t['rms_mm']:g} mm, >= {t['pass_pct_v1']:g} % within ±{tol:g} mm with beyond-cap points "
+                   f"as failures, <= {t['max_pct_excluded']:g} % excluded",
            "spec_version": spec["spec_version"]}
     tgt["label"] = f"{tgt['result']} · {ex:.1f} % excluded"
     out = {"target": tgt}
@@ -205,7 +234,7 @@ def verdict(m, legacy_within_pct=None, accept_pct=95.0, spec=None, accuracy=None
     return out
 
 
-def engine_verdict(dv, excluded_vertices, accepted, gate_basis="", spec=None, accuracy=None):
+def engine_verdict(dv, excluded_vertices, accepted, gate_basis="", spec=None, balance_excluded=None):
     """Conversion report: the honest target verdict on the scan-vertex -> solid deviations next to the engine's
     own acceptance gate (engine-limit result). excluded_vertices: vertices the gate left out (threads, scan-only
     stubs, balance cuts, ...): they are named exclusions, so their % is shown and a PASS above 5 % is refused."""
@@ -213,8 +242,8 @@ def engine_verdict(dv, excluded_vertices, accepted, gate_basis="", spec=None, ac
     dv = np.asarray(dv, float)
     ex = np.zeros(len(dv), bool) if excluded_vertices is None else np.asarray(excluded_vertices, bool)
     cap = (~ex) & (np.abs(dv) > spec["outlier_cap"]["cap_mm"])
-    m = metrics(dv, ex, cap)
-    out = verdict(m, spec=spec, accuracy=accuracy)
+    m = metrics(dv, ex, cap, balance_excluded=balance_excluded)
+    out = verdict(m, spec=spec)
     exp = m["pct_excluded"]
     lim = spec["pass"]["target"]["max_pct_excluded"]
     refused = bool(accepted) and exp > lim
