@@ -264,7 +264,7 @@ def _stage_cap(pr, frac, max_s):
 
 END_REASONS = ("ok", "crashed", "cancelled", "timed_out", "rejected_by_gate",
                "time_cap", "builder_failed", "approx_hull", "gate_rejected",
-               "fillet_incomplete")
+               "fillet_incomplete", "stage_limit")
 
 
 def _stage_deadline(pr, stage_name):
@@ -716,8 +716,13 @@ def _impeller_required_failure(rep, report_path, t0, mesh, why):
     """Part type = Impeller (impeller='on'): the run fails with the recogniser's reason instead of falling
     through to the general method (whose coaxial/freeform stages can take hours on a dense blade scan)."""
     rep["status"] = "failed"
-    if rep.get("end_reason") != "builder_failed":
-        rep["end_reason"] = "builder_failed" if "no crossing" in str(why) else rep.get("end_reason")
+    rep["end_reason"] = "builder_failed"
+    detail = rep.get("failure_detail") if isinstance(rep.get("failure_detail"), dict) else {}
+    rep["failure_detail"] = {
+        "stage": detail.get("stage") or "impeller",
+        "builder": detail.get("builder") or "recogniser",
+        "reason": detail.get("reason") or str(why),
+    }
     rep["failure"] = f"Part type Impeller: the impeller recogniser could not build this part - {why}"
     rep.setdefault("warnings", []).append("Part type is Impeller, so the general method was not tried. "
                                           "Set Part type to Auto to let it try (slow on dense scans).")
@@ -1011,8 +1016,6 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         from . import impeller as I
         tp = time.time()
         impeller_mesh = CURRENT.get("deviation_mesh") if CURRENT.get("deviation_mesh") is not None else mesh
-        if CURRENT.get("deviation_mesh") is not None:
-            rep.setdefault("notes", []).append("impeller recognition used the full un-decimated mesh")
         try:
             nb, pinfo = I.probe(impeller_mesh)
         except Exception as ex:  # noqa: BLE001
@@ -1021,6 +1024,8 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                         fell_through_to="none (Part type Impeller)" if pr.impeller == "on" else "gear / screw / prismatic")
         rep["stages"]["impeller_probe"] = pinfo | {"blades": nb, "seconds": round(time.time() - tp, 2)}
         if nb is not None:
+            if CURRENT.get("deviation_mesh") is not None:
+                rep.setdefault("notes", []).append("impeller recognition used the full un-decimated mesh")
             _stage(rep, "impeller")
             from .impeller_run import run_impeller
             rep_before = copy.deepcopy(rep)

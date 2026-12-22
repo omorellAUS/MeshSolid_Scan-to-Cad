@@ -16,16 +16,30 @@ import subprocess
 import sys
 import time
 
+PROCESS_TERMINATE = 0x0001
+TIMEOUT_EXIT = 6
+POSIX_GRACE_S = 0.75
+
+
+def _use_windll():
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    return hasattr(ctypes, "windll")
+
 
 def _alive(pid):
-    if os.name == "nt":
+    if _use_windll():
         import ctypes
         k = ctypes.windll.kernel32
         h = k.OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION
         if not h:
             return False
         code = ctypes.c_ulong()
-        k.GetExitCodeProcess(h, ctypes.byref(code)); k.CloseHandle(h)
+        try:
+            k.GetExitCodeProcess(h, ctypes.byref(code))
+        finally:
+            k.CloseHandle(h)
         return code.value == 259                       # STILL_ACTIVE
     try:
         os.kill(pid, 0)
@@ -38,15 +52,121 @@ def _alive(pid):
         return True
 
 
-def _kill(pid):
-    if os.name == "nt":
-        subprocess.call(["taskkill", "/F", "/T", "/PID", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        import signal
+def _win_descendant_pids(root_pid):
+    """Child and grandchild PIDs of root_pid. Empty when the snapshot cannot be taken."""
+    import ctypes
+    from ctypes import wintypes
+
+    k = ctypes.windll.kernel32
+    TH32CS_SNAPPROCESS = 0x00000002
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    try:
+        snap = k.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    except Exception:
+        return []
+    if not snap or snap in (-1, 0xFFFFFFFF):
+        return []
+    children = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        first = getattr(k, "Process32FirstW", None) or getattr(k, "Process32First", None)
+        nxt = getattr(k, "Process32NextW", None) or getattr(k, "Process32Next", None)
+        if first is None or nxt is None or not first(snap, ctypes.byref(entry)):
+            return []
+        while True:
+            children.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+            if not nxt(snap, ctypes.byref(entry)):
+                break
+    except Exception:
+        return []
+    finally:
         try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
+            k.CloseHandle(snap)
+        except Exception:
             pass
+
+    out, stack, seen = [], list(children.get(int(root_pid), [])), set()
+    while stack:
+        child = stack.pop()
+        if child in seen or child == int(root_pid):
+            continue
+        seen.add(child)
+        out.append(child)
+        stack.extend(children.get(child, []))
+    return out
+
+
+def _taskkill_tree(pid):
+    subprocess.call(["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _kill_windows(pid):
+    import ctypes
+    k = ctypes.windll.kernel32
+    # Stop worker children first so they do not linger, without taskkill /T on the engine
+    # (that would make the engine exit 1 instead of 6).
+    try:
+        descendants = _win_descendant_pids(pid)
+    except Exception:
+        descendants = []
+    for child in descendants:
+        _taskkill_tree(child)
+
+    handle = None
+    terminated = False
+    try:
+        handle = k.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+        if handle:
+            terminated = bool(k.TerminateProcess(handle, TIMEOUT_EXIT))
+    except Exception:
+        terminated = False
+    finally:
+        if handle:
+            k.CloseHandle(handle)
+    if not terminated:
+        _taskkill_tree(pid)
+
+
+def _kill_posix(pid):
+    import signal
+    timeout_sig = getattr(signal, "SIGUSR1", None)
+    if timeout_sig is not None:
+        try:
+            os.kill(pid, timeout_sig)
+        except OSError:
+            return
+        deadline = time.time() + POSIX_GRACE_S
+        while time.time() < deadline:
+            if not _alive(pid):
+                return
+            time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _kill(pid):
+    if _use_windll():
+        _kill_windows(pid)
+    else:
+        _kill_posix(pid)
 
 
 def mark_timeout(report_path, budget):
