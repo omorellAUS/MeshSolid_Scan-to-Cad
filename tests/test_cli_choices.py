@@ -102,3 +102,81 @@ def test_new_flags_parse():
     with pytest.raises(SystemExit) as caught:
         parser.parse_args(["scan.stl", "--accuracy", "nope"])
     assert caught.value.code == 2
+
+
+# 2.0.7.1 option flags, used when tag 2.0.7.1 is not reachable (shallow checkout).
+OPTIONS_2071 = [
+    "--merge", "-o", "--output", "--report", "--deviation-ply", "--preview", "--tol",
+    "--accuracy", "--mesh-source", "--parts", "--balance-depth-cap", "--balance-area-cap",
+    "--backface-ring", "--backface-ring-mm", "--fillets", "--fuse-fast", "--fuse-bench",
+    "--sharp-deg", "--round-tol", "--no-split-bodies", "--builder", "--rim-slots",
+    "--balance-cuts", "--gears", "--gear-build", "--device", "--bearing-build", "--screws",
+    "--impeller", "--normalise", "--time-budget", "--run-cap", "--allow-approx", "--note",
+    "--max-tools", "--no-round", "--measure",
+]
+
+
+def parse_cli_option_flags(cli_src):
+    flags = set()
+    for match in re.finditer(
+        r'add_argument\(\s*((?:["\'][^"\']+["\']\s*,\s*)*["\'][^"\']+["\'])',
+        cli_src,
+    ):
+        for token in re.findall(r'["\']([^"\']+)["\']', match.group(1)):
+            if token.startswith("-"):
+                flags.add(token)
+    return flags
+
+
+def baseline_2071_flags():
+    import subprocess
+    try:
+        src = subprocess.check_output(
+            ["git", "show", "2.0.7.1:meshsolid/cli.py"],
+            cwd=ROOT,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        flags = parse_cli_option_flags(src)
+        if flags:
+            return flags
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+        pass
+    return set(OPTIONS_2071)
+
+
+def removed_2071_flags(current, baseline):
+    return sorted(set(baseline) - set(current))
+
+
+def test_current_cli_keeps_every_2_0_7_1_option():
+    current = parse_cli_option_flags((ROOT / "meshsolid" / "cli.py").read_text(encoding="utf-8"))
+    missing = removed_2071_flags(current, baseline_2071_flags())
+    assert missing == []
+
+
+def test_cli_option_diff_allows_additive_flags():
+    current = parse_cli_option_flags((ROOT / "meshsolid" / "cli.py").read_text(encoding="utf-8"))
+    current.add("--future-flag")
+    missing = removed_2071_flags(current, baseline_2071_flags())
+    assert missing == []
+
+
+def test_cli_option_diff_fails_when_a_2_0_7_1_flag_is_removed():
+    current = parse_cli_option_flags((ROOT / "meshsolid" / "cli.py").read_text(encoding="utf-8"))
+    current.discard("--measure")
+    missing = removed_2071_flags(current, baseline_2071_flags())
+    assert "--measure" in missing
+
+
+def test_cli_option_diff_falls_back_when_tag_is_unreachable(monkeypatch):
+    import subprocess
+
+    def boom(*_a, **_k):
+        raise subprocess.CalledProcessError(128, ["git", "show"])
+
+    monkeypatch.setattr(subprocess, "check_output", boom)
+    flags = baseline_2071_flags()
+    assert set(OPTIONS_2071) <= flags
+    current = parse_cli_option_flags((ROOT / "meshsolid" / "cli.py").read_text(encoding="utf-8"))
+    assert removed_2071_flags(current, flags) == []
