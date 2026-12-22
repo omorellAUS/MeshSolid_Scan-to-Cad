@@ -706,7 +706,10 @@ def analyse(mesh, n_axis_iter=6, log=print):
         ssp, srms = smooth_curve(Tt, St, n_knots=10, end_window=3.0)
         th0, reached = t_at_z_or_end(hsp, z_le, T.min() - 5, T.max(), T.min())
         info["hub_reaches_le_plane"] = bool(reached)
-        th1 = t_at_r(hsp, r_te, T.min(), T.max() + 10)
+        th1, hsp_w = t_at_r_wide(hsp, r_te, T.min(), T.max() + 10)
+        if hsp_w is not hsp:
+            info["hub_end_secant_widened"] = True
+            hsp = hsp_w
         ts1, ssp_w = t_at_r_wide(ssp, r_te, Tt.min(), Tt.max() + 10)
         if ssp_w is not ssp:
             info["tip_end_secant_widened"] = True
