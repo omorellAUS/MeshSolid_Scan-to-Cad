@@ -38,3 +38,69 @@ def test_edge_round_recovers_radius():
     w = np.where(h < rho, t2 - rho + np.sqrt(np.clip(rho ** 2 - (rho - h) ** 2, 0, None)), t2)
     out = I.edge_round(h, w)
     assert abs(out["rho"] - rho) < 0.05 and abs(out["half_t"] - t2) < 0.05
+
+
+def test_impeller_uses_full_mesh_when_recognition_is_decimated(tmp_path, monkeypatch):
+    """When recognition is reduced, impeller probe/build see the full mesh; auto fallthrough keeps the reduced copy."""
+    from meshsolid import gear as G
+    from meshsolid import impeller_run as IR
+    from meshsolid import pipeline as P
+    from meshsolid import screw as SC
+    from meshsolid.pipeline import CURRENT, Params, run
+
+    dense = trimesh.creation.icosphere(subdivisions=3, radius=20.0)
+    stl = tmp_path / "dense.stl"
+    dense.export(stl)
+    target = 200
+    seen = {}
+
+    def fake_probe_yes(mesh):
+        seen["probe"] = mesh
+        seen["full"] = CURRENT.get("deviation_mesh")
+        return 8, {"reason": "forced impeller"}
+
+    def fake_run_impeller(mesh, rep, *args, **kwargs):
+        seen["run"] = mesh
+        rep["status"] = "ok"
+        rep["end_reason"] = "ok"
+        return rep, object()
+
+    monkeypatch.setattr(I, "probe", fake_probe_yes)
+    monkeypatch.setattr(IR, "run_impeller", fake_run_impeller)
+    rep, *_ = run(str(stl), str(tmp_path / "hit.step"), str(tmp_path / "hit.json"),
+                  Params(decimate_for_recognition=target, impeller="auto"))
+
+    dinfo = rep.get("decimation") or {}
+    assert dinfo, "expected decimate_for_recognition to keep a full deviation mesh"
+    full_faces = int(dinfo["deviation_faces"])
+    rec_faces = int(dinfo["to_faces"])
+    assert rec_faces < full_faces
+    assert seen.get("full") is not None
+    assert len(seen["probe"].faces) == full_faces
+    assert len(seen["run"].faces) == full_faces
+    assert len(seen["probe"].faces) != rec_faces
+    notes = " ".join(rep.get("notes") or [])
+    assert "full un-decimated mesh" in notes, notes
+
+    general = {}
+
+    def fake_probe_no(mesh):
+        seen["probe_fallthrough"] = mesh
+        return None, {"reason": "not an impeller"}
+
+    def fake_segment(mesh, sp=None, rng_seed=0):
+        general["mesh"] = mesh
+        raise RuntimeError("captured general-path mesh")
+
+    monkeypatch.setattr(I, "probe", fake_probe_no)
+    monkeypatch.setattr(G, "analyse", lambda mesh, tol: (None, {"reason": "mocked"}))
+    monkeypatch.setattr(SC, "analyse", lambda mesh, tol: (None, {"reason": "mocked"}))
+    monkeypatch.setattr(P, "segment", fake_segment)
+    try:
+        run(str(stl), str(tmp_path / "miss.step"), str(tmp_path / "miss.json"),
+            Params(decimate_for_recognition=target, impeller="auto"))
+    except RuntimeError as ex:
+        assert "captured general-path mesh" in str(ex)
+    assert len(seen["probe_fallthrough"].faces) == full_faces
+    assert general.get("mesh") is not None
+    assert len(general["mesh"].faces) == rec_faces
