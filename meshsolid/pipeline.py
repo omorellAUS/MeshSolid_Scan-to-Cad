@@ -1009,8 +1009,11 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         _stage(rep, "impeller_probe")
         from . import impeller as I
         tp = time.time()
+        impeller_mesh = CURRENT.get("deviation_mesh") if CURRENT.get("deviation_mesh") is not None else mesh
+        if CURRENT.get("deviation_mesh") is not None:
+            rep.setdefault("notes", []).append("impeller recognition used the full un-decimated mesh")
         try:
-            nb, pinfo = I.probe(mesh)
+            nb, pinfo = I.probe(impeller_mesh)
         except Exception as ex:  # noqa: BLE001
             nb, pinfo = None, {"reason": f"probe exception: {type(ex).__name__}: {ex}"}
             _recogniser(rep, "impeller_probe", "failed", ex,
@@ -1021,7 +1024,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             from .impeller_run import run_impeller
             rep_before = copy.deepcopy(rep)
             try:
-                rep, shape = run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step, deviation_ply,
+                rep, shape = run_impeller(impeller_mesh, rep, pr, tol, accept_rms, accept_p95, out_step, deviation_ply,
                                           preview_png, input_path, measurements, pr.notes, nb, pinfo)
             except Exception as ex:  # noqa: BLE001
                 from .errors import BuilderFailed
