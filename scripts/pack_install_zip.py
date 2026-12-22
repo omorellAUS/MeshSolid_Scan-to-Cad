@@ -262,6 +262,23 @@ def check_deny_list(members: list[str]) -> None:
             raise ValueError(f"deny-list rejected zip member: {name}")
 
 
+LEGACY_CHANGELOG_VERSION = (2, 0, 7, 1)
+
+
+def _is_legacy_changelog_version(version: str | None) -> bool:
+    """True only for a parseable version <= 2.0.7.1 (before ### Shipped files was required)."""
+    if not version:
+        return False
+    match = re.match(r"\s*v?(\d+(?:\.\d+)*)", str(version))
+    if not match:
+        return False
+    parts = tuple(int(x) for x in match.group(1).split("."))
+    width = max(4, len(parts), len(LEGACY_CHANGELOG_VERSION))
+    parts = parts + (0,) * (width - len(parts))
+    legacy = LEGACY_CHANGELOG_VERSION + (0,) * (width - len(LEGACY_CHANGELOG_VERSION))
+    return parts <= legacy
+
+
 def check_shipped_files(
     changelog_text: str,
     members: list[str],
@@ -272,7 +289,12 @@ def check_shipped_files(
     block = shipped_files_block(section)
     if block is None:
         # Older CHANGELOG sections (including current 2.0.7.1) have no shipped-files heading.
-        return
+        # From 2.0.7.2 on, a missing '### Shipped files' heading is an error, not a silent pass.
+        if _is_legacy_changelog_version(version):
+            return
+        raise ValueError(
+            f"CHANGELOG.md section for {version or 'current release'} is missing '### Shipped files'"
+        )
     paths = [p.strip() for p in re.findall(r"`([^`]+)`", block) if p.strip()]
     none_line = any(line.strip().lower() == "shipped files: none" for line in block.splitlines())
     has_paths = bool(paths)

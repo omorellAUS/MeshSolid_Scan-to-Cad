@@ -244,3 +244,49 @@ def test_requirements_pins_fast_simplification():
     lines = [ln.strip() for ln in (ROOT / "requirements.txt").read_text().splitlines()]
     assert "fast-simplification==0.2.0" in lines
     assert "fast-simplification" not in lines
+
+
+def _changelog_without_shipped(version):
+    return f"# MeshSolid {version}\n\nNotes.\n\n# MeshSolid 2.0.7\n\nOlder notes.\n"
+
+
+def test_legacy_2071_without_shipped_files_still_passes(tmp_path):
+    from scripts.pack_install_zip import verify_install_zip
+
+    zpath = _write_zip(tmp_path / "MeshSolid-2.0.7.1-windows.zip", {
+        "MeshSolid-2.0.7.1/meshsolid/cli.py": "# cli\n",
+    })
+    digest = verify_install_zip(
+        zpath,
+        changelog_text=_changelog_without_shipped("2.0.7.1"),
+        version="2.0.7.1",
+    )
+    assert isinstance(digest, str) and len(digest) == 64
+
+
+def test_2072_without_shipped_files_fails(tmp_path):
+    from scripts.pack_install_zip import verify_install_zip
+
+    zpath = _write_zip(tmp_path / "MeshSolid-2.0.7.2-windows.zip", {
+        "MeshSolid-2.0.7.2/meshsolid/cli.py": "# cli\n",
+    })
+    with pytest.raises(ValueError, match="missing '### Shipped files'"):
+        verify_install_zip(
+            zpath,
+            changelog_text=_changelog_without_shipped("2.0.7.2"),
+            version="2.0.7.2",
+        )
+
+
+def test_208_without_shipped_files_fails(tmp_path):
+    from scripts.pack_install_zip import verify_install_zip
+
+    zpath = _write_zip(tmp_path / "MeshSolid-2.0.8-windows.zip", {
+        "MeshSolid-2.0.8/meshsolid/cli.py": "# cli\n",
+    })
+    with pytest.raises(ValueError, match="missing '### Shipped files'"):
+        verify_install_zip(
+            zpath,
+            changelog_text=_changelog_without_shipped("2.0.8"),
+            version="2.0.8",
+        )
