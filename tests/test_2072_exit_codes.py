@@ -296,3 +296,82 @@ def test_kill_windows_skips_own_pid_but_kills_workers_and_terminates_engine_with
     assert str(me) not in killed
     assert "2001" in killed and "2002" in killed
     assert ("TerminateProcess", 0xBEEF, 6) in kernel.calls
+
+
+def test_win_descendant_pids_excludes_venv_launcher_stub_chain_and_keeps_sibling_workers(monkeypatch):
+    """Python 3.13 venv: engine E (1000) -> venv stub V (2000) -> watchdog W (os.getpid()) -> W_child (2002).
+
+    Sibling engine workers: E -> worker_stub (3000) -> worker (3001).
+    """
+    from meshsolid import watchdog as W
+
+    engine, venv_stub, w_child, worker_stub, worker = 1000, 2000, 2002, 3000, 3001
+    me = os.getpid()
+    kernel = _FakeSnapshotKernel32({
+        engine: [venv_stub, worker_stub],
+        venv_stub: [me],
+        me: [w_child],
+        worker_stub: [worker],
+    })
+    _install_fake_windll(monkeypatch, kernel)
+
+    pids = W._win_descendant_pids(engine)
+
+    for excluded in (engine, venv_stub, me, w_child):
+        assert excluded not in pids
+    assert sorted(pids) == sorted([worker_stub, worker])
+
+
+def test_kill_windows_keeps_venv_launcher_stub_alive_and_terminates_engine_with_6(monkeypatch):
+    from meshsolid import watchdog as W
+
+    engine, venv_stub, w_child, worker_stub, worker = 1000, 2000, 2002, 3000, 3001
+    me = os.getpid()
+    kernel = _FakeSnapshotKernel32({
+        engine: [venv_stub, worker_stub],
+        venv_stub: [me],
+        me: [w_child],
+        worker_stub: [worker],
+    })
+    taskkill = _install_fake_windll(monkeypatch, kernel)
+
+    W._kill_windows(engine)
+
+    killed = [cmd[-1] for cmd in taskkill if cmd[:4] == ["taskkill", "/F", "/T", "/PID"]]
+    assert str(venv_stub) not in killed
+    assert str(me) not in killed
+    assert str(w_child) not in killed
+    assert str(engine) not in killed
+    assert str(worker_stub) in killed
+    assert str(worker) in killed
+    assert ("TerminateProcess", 0xBEEF, 6) in kernel.calls
+
+
+def test_win_descendant_pids_cyclic_parent_snapshot_terminates(monkeypatch):
+    """Recycled/stale PIDs: parent_of says me -> 2000 -> me, and 2000 is listed as a child of me."""
+    from meshsolid import watchdog as W
+
+    engine, venv_stub, worker = 1000, 2000, 3000
+    me = os.getpid()
+    kernel = _FakeSnapshotKernel32({
+        engine: [venv_stub, worker, me],
+        venv_stub: [me],
+        me: [venv_stub, engine],
+    })
+    _install_fake_windll(monkeypatch, kernel)
+
+    def _on_alarm(signum, frame):
+        raise TimeoutError("_win_descendant_pids did not terminate on a cyclic snapshot")
+
+    old = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(10)
+    try:
+        pids = W._win_descendant_pids(engine)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+
+    assert me not in pids
+    assert venv_stub not in pids
+    assert engine not in pids
+    assert sorted(pids) == [worker]

@@ -81,6 +81,7 @@ def _win_descendant_pids(root_pid):
     if not snap or snap in (-1, 0xFFFFFFFF):
         return []
     children = {}
+    parent_of = {}
     try:
         entry = PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
@@ -90,6 +91,7 @@ def _win_descendant_pids(root_pid):
             return []
         while True:
             children.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+            parent_of[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
             if not nxt(snap, ctypes.byref(entry)):
                 break
     except Exception:
@@ -100,12 +102,21 @@ def _win_descendant_pids(root_pid):
         except Exception:
             pass
 
-    self_pid = os.getpid()
+    # On Windows the watchdog is a descendant of the engine, and a venv launcher stub
+    # (venv\Scripts\python.exe) can sit between the engine and the watchdog itself. Protect the whole
+    # chain from the engine down to os.getpid() so taskkill /T never takes the watchdog with it.
+    protected = {int(root_pid)}
+    cur = os.getpid()
+    steps = 0
+    while cur and cur not in protected and steps < 1024:
+        protected.add(cur)
+        cur = parent_of.get(cur, 0)
+        steps += 1
     out, stack, seen = [], list(children.get(int(root_pid), [])), set()
     while stack:
         child = stack.pop()
-        # The watchdog is itself a child of the engine on Windows; never list it or walk into its children.
-        if child in seen or child in (int(root_pid), self_pid):
+        # Never list the engine, the watchdog, the launcher stub(s) above it, or walk into their children.
+        if child in seen or child in protected:
             continue
         seen.add(child)
         out.append(child)
