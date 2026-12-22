@@ -100,10 +100,12 @@ def _win_descendant_pids(root_pid):
         except Exception:
             pass
 
+    self_pid = os.getpid()
     out, stack, seen = [], list(children.get(int(root_pid), [])), set()
     while stack:
         child = stack.pop()
-        if child in seen or child == int(root_pid):
+        # The watchdog is itself a child of the engine on Windows; never list it or walk into its children.
+        if child in seen or child in (int(root_pid), self_pid):
             continue
         seen.add(child)
         out.append(child)
@@ -125,7 +127,10 @@ def _kill_windows(pid):
         descendants = _win_descendant_pids(pid)
     except Exception:
         descendants = []
+    self_pid = os.getpid()
     for child in descendants:
+        if child == self_pid:
+            continue
         _taskkill_tree(child)
 
     handle = None

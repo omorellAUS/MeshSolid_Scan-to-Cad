@@ -234,3 +234,65 @@ def test_full_mesh_note_only_when_impeller_probe_hits(tmp_path, monkeypatch):
     current_notes = (CURRENT.get("rep") or {}).get("notes") or []
     notes = " ".join(list(miss_notes) + list(current_notes))
     assert NOTE not in notes
+
+
+class _FakeSnapshotKernel32(_FakeKernel32):
+    """Toolhelp32 snapshot over a fixed {parent pid: [child pids]} process table."""
+
+    def __init__(self, children):
+        super().__init__()
+        self.rows = [(parent, child) for parent, kids in children.items() for child in kids]
+        self.pos = 0
+
+    def CreateToolhelp32Snapshot(self, flags, pid):
+        self.calls.append(("CreateToolhelp32Snapshot", flags, pid))
+        self.pos = 0
+        return 0x5A5A
+
+    def _fill(self, entry):
+        parent, child = self.rows[self.pos]
+        entry._obj.th32ParentProcessID = parent
+        entry._obj.th32ProcessID = child
+        self.pos += 1
+        return 1
+
+    def Process32FirstW(self, snap, entry):
+        return self._fill(entry) if self.rows else 0
+
+    def Process32NextW(self, snap, entry):
+        return self._fill(entry) if self.pos < len(self.rows) else 0
+
+
+def test_win_descendant_pids_excludes_watchdog_own_pid_and_keeps_siblings(monkeypatch):
+    from meshsolid import watchdog as W
+
+    engine, worker_a, worker_b, grandchild, own_child = 1000, 2001, 2002, 3001, 4001
+    me = os.getpid()
+    kernel = _FakeSnapshotKernel32({
+        engine: [worker_a, me, worker_b],
+        worker_a: [grandchild],
+        me: [own_child],
+    })
+    _install_fake_windll(monkeypatch, kernel)
+
+    pids = W._win_descendant_pids(engine)
+
+    assert me not in pids
+    assert own_child not in pids
+    assert sorted(pids) == sorted([worker_a, worker_b, grandchild])
+
+
+def test_kill_windows_skips_own_pid_but_kills_workers_and_terminates_engine_with_6(monkeypatch):
+    from meshsolid import watchdog as W
+
+    me = os.getpid()
+    kernel = _FakeKernel32()
+    taskkill = _install_fake_windll(monkeypatch, kernel)
+    monkeypatch.setattr(W, "_win_descendant_pids", lambda pid: [2001, me, 2002])
+
+    W._kill_windows(4242)
+
+    killed = [cmd[-1] for cmd in taskkill if cmd[:4] == ["taskkill", "/F", "/T", "/PID"]]
+    assert str(me) not in killed
+    assert "2001" in killed and "2002" in killed
+    assert ("TerminateProcess", 0xBEEF, 6) in kernel.calls
