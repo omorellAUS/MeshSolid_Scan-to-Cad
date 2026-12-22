@@ -1,7 +1,11 @@
+import inspect
+
 import numpy as np
+import pytest
 import trimesh
 
 from meshsolid import impeller as I
+from meshsolid.errors import BuilderFailed
 
 
 def _rotor(n_blades, r_in=10.0, r_out=40.0, teeth_only=False):
@@ -104,3 +108,34 @@ def test_impeller_uses_full_mesh_when_recognition_is_decimated(tmp_path, monkeyp
     assert len(seen["probe_fallthrough"].faces) == full_faces
     assert general.get("mesh") is not None
     assert len(general["mesh"].faces) == rec_faces
+
+
+def test_hub_rim_crossing_uses_wide_retry_when_spline_ends_short_of_r_te():
+    """Cummins hub data stops ~0.07 mm short of r_te (68.859 vs 68.9254)."""
+    r_end, r_te = 68.859, 68.9254
+    rinc, zdrop = 2.7, 6.0
+    r = np.r_[np.linspace(20.0, r_end - rinc, 50),
+              (r_end - rinc) + rinc * np.sin(np.linspace(0, np.pi / 2, 12))[1:]]
+    z = np.r_[np.linspace(10.0, 3.0, 50),
+              3.0 - zdrop * (1 - np.cos(np.linspace(0, np.pi / 2, 12)))[1:]]
+    T, S = r - z, r + z
+    order = np.argsort(T)
+    T, S = T[order], S[order]
+    hsp, _ = I.smooth_curve(T, S, n_knots=14)
+    assert abs(float((hsp(hsp.t1) + hsp.t1) / 2) - r_end) < 0.02
+
+    with pytest.raises(BuilderFailed, match="no crossing"):
+        I.t_at_r(hsp, r_te, T.min(), T.max() + 10)
+
+    info = {}
+    th1, hsp_w = I.t_at_r_wide(hsp, r_te, T.min(), T.max() + 10)
+    if hsp_w is not hsp:
+        info["hub_end_secant_widened"] = True
+        hsp = hsp_w
+    assert info.get("hub_end_secant_widened") is True
+    assert abs(float((hsp(th1) + th1) / 2) - r_te) < 1e-6
+    I.MerCurve(hsp, T.min(), th1)
+
+    src = inspect.getsource(I.analyse)
+    assert "th1, hsp_w = t_at_r_wide(hsp, r_te, T.min(), T.max() + 10)" in src
+    assert 'info["hub_end_secant_widened"] = True' in src
