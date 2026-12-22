@@ -1,3 +1,17 @@
+# MeshSolid 2.0.7.2
+
+Builder error fixes on 2.0.7.1. Not a release.
+
+- PR #20: impeller recognition uses the full mesh.
+- PR #21: impeller builds skip fillets. The fillet ladder is capped at 600 s. When the ladder does not finish, the pre-fillet STEP is kept and the run is `fillet_incomplete`, exit 4.
+- PR #22: a Cummins hub rim crossing uses the wide retry (`t_at_r_wide`).
+- PR #23 and PR #25: a watchdog timeout exits 6 on Windows and POSIX. On Windows the watchdog excludes its own process (`os.getpid()`) from the tree kill. Recogniser failures are classified as `builder_failed`, and stage limits are recorded as `stage_limit`.
+- PR #24: `scripts/profile_x2b1941_207.bat` is in the install zip. `fast-simplification` is pinned to `==0.2.0`. The zip build checks the deny-list, the `### Shipped files` declaration, and prints the zip SHA-256. A CLI option diff check keeps every 2.0.7.1 option.
+
+### Shipped files
+
+- `scripts/profile_x2b1941_207.bat`
+
 # MeshSolid 2.0.7.1
 
 Honest results, on the 2.0.6 engine. Not a release.
