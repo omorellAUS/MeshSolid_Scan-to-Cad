@@ -263,7 +263,8 @@ def _stage_cap(pr, frac, max_s):
 
 
 END_REASONS = ("ok", "crashed", "cancelled", "timed_out", "rejected_by_gate",
-               "time_cap", "builder_failed", "approx_hull", "gate_rejected")
+               "time_cap", "builder_failed", "approx_hull", "gate_rejected",
+               "fillet_incomplete")
 
 
 def _stage_deadline(pr, stage_name):
@@ -1307,6 +1308,9 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                     b = build_prismatic(mesh, tol)
                     if getattr(pr, "fillets", "off") == "ladder" and getattr(b, "shape", None) is not None:
                         from .fillet_ladder import apply_ladder
+                        if out_step:
+                            write_step(b.shape, out_step)
+                            rep["pre_fillet_step"] = str(out_step)
                         try:
                             filleted, fillet_report = apply_ladder(b.shape, mesh, "ladder")
                             if filleted is not None:
@@ -1317,6 +1321,20 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                                               "totals": {"chains": 0, "applied": 0, "reduced": 0, "skipped": 0, "timed_out": 0}}
                             rep.setdefault("warnings", []).append(
                                 f"fillet ladder failed ({rep['fillets']['error']}). The unfilleted solid was kept.")
+                        if isinstance(rep.get("fillets"), dict) and rep["fillets"].get("incomplete"):
+                            # Keep the pre-fillet STEP already on disk; do not overwrite or delete it.
+                            if out_step:
+                                rep["step"] = str(out_step)
+                            rep["status"] = "failed"
+                            rep["end_reason"] = "fillet_incomplete"
+                            why = rep["fillets"].get("incomplete_reason") or "fillet ladder incomplete"
+                            rep["failure"] = f"{why}. The pre-fillet solid was kept."
+                            attempts.append(b.to_json())
+                            rep["seconds"] = time.time() - t0
+                            _stage(rep, "done")
+                            if report_path:
+                                _save_report(rep, report_path)
+                            return rep, getattr(b, "shape", None), mesh, regions, labels
                     attempts.append(b.to_json())
                 except PrismaticError as exc:
                     rep["prismatic_error"] = str(exc)

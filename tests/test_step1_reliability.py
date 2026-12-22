@@ -19,7 +19,8 @@ from meshsolid.pipeline import END_REASONS, Params, _stage_deadline
 def test_end_reasons_are_the_five_names():
     assert set(END_REASONS) == {
         "ok", "crashed", "cancelled", "timed_out", "rejected_by_gate",
-        "time_cap", "builder_failed", "approx_hull", "gate_rejected"}
+        "time_cap", "builder_failed", "approx_hull", "gate_rejected",
+        "fillet_incomplete"}
 
 
 def test_stage_limits_exist_and_shrink_with_a_budget():

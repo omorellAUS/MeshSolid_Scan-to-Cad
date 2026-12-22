@@ -34,42 +34,6 @@ def impeller_build_stage(binfo):
             "fuse_profile": binfo.get("fuse_profile"), "fuse_bench": binfo.get("fuse_bench")}
 
 
-def _le_tip_skip(spec):
-    """True on a leading-edge tip. Rounding there is wear, so the ladder leaves it sharp."""
-    frame = getattr(spec, "frame", None)
-    if frame is None:
-        return None
-    z_le = float(getattr(spec, "z_le", 0.0) or 0.0)
-    r_te = float(getattr(spec, "r_te", 0.0) or 0.0)
-
-    def skip(mid):
-        local = np.asarray(mid, float) - np.asarray(frame.a0, float)
-        radius = float(np.hypot(local @ np.asarray(frame.e1, float), local @ np.asarray(frame.e2, float)))
-        height = float(local @ np.asarray(frame.u, float))
-        return abs(height - z_le) < 2.0 and r_te > 0.0 and radius > 0.65 * r_te
-
-    return skip
-
-
-def _balance_cut_points(rep, spec):
-    """World points of named balance cuts. The ladder does not fillet those edges."""
-    frame = getattr(spec, "frame", None)
-    if frame is None:
-        return []
-    points = []
-    for feat in ((rep.get("face_features") or {}).get("features") or []):
-        if feat.get("kind") != "balance_cut":
-            continue
-        radius = 0.5 * (float(feat.get("r_inner") or 0.0) + float(feat.get("r_outer") or 0.0))
-        angle = np.radians(float(feat.get("centre_deg") or 0.0))
-        height = float(feat.get("z_mm") or 0.0)
-        points.append(np.asarray(frame.a0, float)
-                      + radius * np.cos(angle) * np.asarray(frame.e1, float)
-                      + radius * np.sin(angle) * np.asarray(frame.e2, float)
-                      + height * np.asarray(frame.u, float))
-    return points
-
-
 def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, deviation_ply=None,
                  preview_png=None, input_path="", measurements=None, notes=None, N=None, probe_info=None):
     from . import impeller as I
@@ -145,20 +109,14 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
         rep["face_features"] = {"error": f"{type(ex).__name__}: {ex}"}
     _log_impeller(rep, "face_features", _t)
     if getattr(pr, "fillets", "off") == "ladder" and shape is not None:
-        from .fillet_ladder import apply_ladder
-        _t = time.perf_counter()
-        try:
-            filleted, fillet_report = apply_ladder(
-                shape, mesh, "ladder", le_tip=_le_tip_skip(spec),
-                skip_points=_balance_cut_points(rep, spec))
-            if filleted is not None:
-                shape = filleted
-            rep["fillets"] = fillet_report
-        except Exception as exc:  # noqa: BLE001
-            rep["fillets"] = {"error": f"{type(exc).__name__}: {exc}", "chains": [],
-                              "totals": {"chains": 0, "applied": 0, "reduced": 0, "skipped": 0, "timed_out": 0}}
-            rep.setdefault("warnings", []).append(f"fillet ladder failed ({rep['fillets']['error']}). The unfilleted solid was kept.")
-        _log_impeller(rep, "fillet_ladder", _t)
+        # Fillet ladders on impellers have overrun for hours; keep the valid unfilleted solid.
+        rep["fillets"] = {
+            "skipped": "fillets not applied",
+            "reason": "fillet ladder is skipped on impellers",
+            "chains": [],
+            "totals": {"chains": 0, "applied": 0, "reduced": 0, "skipped": 0, "timed_out": 0},
+        }
+        rep.setdefault("notes", []).append("fillets not applied (skipped on impellers)")
     if getattr(pr, "rim_slots", "auto") == "on":
         _t = time.perf_counter()
         try:
