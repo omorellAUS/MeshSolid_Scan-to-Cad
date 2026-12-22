@@ -14,6 +14,7 @@ import numpy as np
 
 SCALES = (1.0, 0.75, 0.5, 0.25)
 GROUP_TIMEOUT_S = 12.0
+MAX_TOTAL_S = 600.0
 
 
 def fillet_edges_near(shape, points, radius, tolerance_mm=1.2, timeout_s=8.0):
@@ -165,7 +166,8 @@ def _fit_radius(points, origin, direction):
     return radius, residual, "cylinder", float(np.linalg.norm(centre))
 
 
-def apply_ladder(shape, mesh, mode="off", skip_points=None, le_tip=None, timeout_s=GROUP_TIMEOUT_S):
+def apply_ladder(shape, mesh, mode="off", skip_points=None, le_tip=None, timeout_s=GROUP_TIMEOUT_S,
+                 max_total_s=MAX_TOTAL_S):
     """Run the ladder when ``mode`` is ``ladder``. Any other mode leaves the solid unchanged."""
     if mode != "ladder":
         return shape, None
@@ -173,14 +175,21 @@ def apply_ladder(shape, mesh, mode="off", skip_points=None, le_tip=None, timeout
         return None, {"error": "no solid to fillet", "chains": [], "totals": _empty_totals()}
     import sys
     import time
-    t_detect = time.perf_counter()
+    t0 = time.perf_counter()
     try:
         chains = detect_fillet_chains(mesh)
     except ValueError as exc:
         return shape, {"error": str(exc), "chains": [], "totals": _empty_totals()}
-    detect_s = time.perf_counter() - t_detect
+    detect_s = time.perf_counter() - t0
     print(f"[impeller] detect_fillet_chains ({detect_s:.3f}s)", file=sys.stderr, flush=True)
-    built, report = fillet_ladder(shape, chains, timeout_s=timeout_s, skip_points=skip_points, le_tip=le_tip)
+    if _cap_exceeded(t0, max_total_s):
+        report = {"chains": [], "totals": _empty_totals(), "timeout_s": float(timeout_s),
+                  "detect_fillet_chains_s": round(detect_s, 3)}
+        _mark_incomplete(report, max_total_s,
+                         f"fillet ladder exceeded max_total_s ({float(max_total_s):g} s) after detect_fillet_chains")
+        return shape, report
+    built, report = fillet_ladder(shape, chains, timeout_s=timeout_s, skip_points=skip_points, le_tip=le_tip,
+                                  max_total_s=max_total_s, started=t0)
     report["detect_fillet_chains_s"] = round(detect_s, 3)
     return built, report
 
@@ -189,14 +198,23 @@ def _empty_totals():
     return {"chains": 0, "applied": 0, "reduced": 0, "skipped": 0, "timed_out": 0}
 
 
-def fillet_ladder(shape, chains, timeout_s=GROUP_TIMEOUT_S, scales=SCALES, skip_points=None, le_tip=None):
+def fillet_ladder(shape, chains, timeout_s=GROUP_TIMEOUT_S, scales=SCALES, skip_points=None, le_tip=None,
+                  max_total_s=MAX_TOTAL_S, started=None):
     """Fillet ``chains`` onto ``shape``. Returns ``(shape, report)``. The input solid is kept if every attempt fails."""
     if shape is None:
         raise ValueError("fillet ladder needs a solid")
     report = {"chains": [], "totals": {"chains": 0, "applied": 0, "reduced": 0, "skipped": 0, "timed_out": 0},
               "timeout_s": float(timeout_s)}
+    t0 = time.perf_counter() if started is None else float(started)
+    if _cap_exceeded(t0, max_total_s):
+        _mark_incomplete(report, max_total_s,
+                         f"fillet ladder exceeded max_total_s ({float(max_total_s):g} s) before applying chains")
+        return shape, report
+    incomplete = False
     try:
-        rows, built = _run_ladder(shape, chains or [], float(timeout_s), tuple(scales), skip_points, le_tip)
+        rows, built, incomplete = _run_ladder(
+            shape, chains or [], float(timeout_s), tuple(scales), skip_points, le_tip,
+            max_total_s=max_total_s, started=t0)
     except Exception as exc:  # noqa: BLE001
         report["error"] = f"{type(exc).__name__}: {exc}"
         return shape, report
@@ -209,6 +227,10 @@ def fillet_ladder(shape, chains, timeout_s=GROUP_TIMEOUT_S, scales=SCALES, skip_
             report["totals"][status] += 1
         elif status == "timed out":
             report["totals"]["timed_out"] += 1
+    if incomplete:
+        _mark_incomplete(report, max_total_s,
+                         f"fillet ladder exceeded max_total_s ({float(max_total_s):g} s); remaining chains were not applied")
+        return shape if built is None else built, report
     return built, report
 
 
@@ -224,11 +246,29 @@ def fillet_summary(report):
                     skipped=totals.get("skipped", 0), timed_out=totals.get("timed_out", 0)))
 
 
-def _run_ladder(shape, chains, timeout_s, scales, skip_points, le_tip):
+def _cap_exceeded(started, max_total_s):
+    if max_total_s is None:
+        return False
+    return (time.perf_counter() - float(started)) > float(max_total_s)
+
+
+def _mark_incomplete(report, max_total_s, reason):
+    report["incomplete"] = True
+    report["max_total_s"] = float(max_total_s)
+    report["incomplete_reason"] = reason
+    return report
+
+
+def _run_ladder(shape, chains, timeout_s, scales, skip_points, le_tip, max_total_s=MAX_TOTAL_S, started=None):
     rows = []
     ready = []
     match_total = 0.0
+    t0 = time.perf_counter() if started is None else float(started)
+    incomplete = False
     for chain in chains:
+        if _cap_exceeded(t0, max_total_s):
+            incomplete = True
+            break
         row = {"id": chain.get("id"), "fitted_radius_mm": chain.get("fitted_radius_mm"),
                "applied_radius_mm": None, "status": "skipped", "reason": chain.get("reason")}
         if row["reason"]:
@@ -267,8 +307,12 @@ def _run_ladder(shape, chains, timeout_s, scales, skip_points, le_tip):
         ready.append((chain, edge["mid"], worked, row))
         rows.append(row)
     print(f"[impeller] edge matching ({match_total:.3f}s)", file=sys.stderr, flush=True)
+    if incomplete:
+        return rows, shape, True
     if not ready:
-        return rows, shape
+        return rows, shape, False
+    if _cap_exceeded(t0, max_total_s):
+        return rows, shape, True
     combined = _combine(shape, ready, scales, timeout_s)
     if combined is not None:
         scale, built = combined
@@ -277,9 +321,11 @@ def _run_ladder(shape, chains, timeout_s, scales, skip_points, le_tip):
             row["applied_radius_mm"] = round(applied, 3)
             row["status"] = "applied" if abs(scale - 1.0) < 1e-6 and abs(solo_scale - 1.0) < 1e-6 else "reduced"
             row["reason"] = None
-        return rows, built
+        return rows, built, False
     current = shape
     for chain, mid, solo_scale, row in ready:
+        if _cap_exceeded(t0, max_total_s):
+            return rows, current, True
         edge = _match_edge(current, chain) or _match_edge_mid(current, mid)
         if edge is None:
             row["reason"] = "edge lost after an earlier fillet"
@@ -293,7 +339,7 @@ def _run_ladder(shape, chains, timeout_s, scales, skip_points, le_tip):
         row["applied_radius_mm"] = round(float(chain["fitted_radius_mm"]) * solo_scale, 3)
         row["status"] = "applied" if abs(solo_scale - 1.0) < 1e-6 else "reduced"
         row["reason"] = None
-    return rows, current
+    return rows, current, False
 
 
 def _combine(shape, ready, scales, timeout_s):

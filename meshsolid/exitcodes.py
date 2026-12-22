@@ -35,7 +35,7 @@ def exit_code(rep, process_rc=None):
         return 6
     if reason in {"rejected_by_gate", "gate_rejected"}:
         return 3
-    if reason in {"builder_failed", "approx_hull", "stage_limit"} or status == "ok_approx":
+    if reason in {"builder_failed", "approx_hull", "stage_limit", "fillet_incomplete"} or status == "ok_approx":
         return 4
     if reason in {"input_error", "bad_input", "bad_options"} or status in {"input_error", "bad_input"}:
         return 2
