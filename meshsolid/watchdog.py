@@ -103,7 +103,7 @@ def _win_descendant_pids(root_pid):
     out, stack, seen = [], list(children.get(int(root_pid), [])), set()
     while stack:
         child = stack.pop()
-        if child in seen or child == int(root_pid):
+        if child in seen or child in (int(root_pid), os.getpid()):
             continue
         seen.add(child)
         out.append(child)
@@ -126,7 +126,8 @@ def _kill_windows(pid):
     except Exception:
         descendants = []
     for child in descendants:
-        _taskkill_tree(child)
+        if child != os.getpid():
+            _taskkill_tree(child)
 
     handle = None
     terminated = False
