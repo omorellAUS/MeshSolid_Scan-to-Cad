@@ -7,7 +7,9 @@ from pathlib import Path
 
 def _install_timeout_report():
     """On SIGTERM (user cancel / external timeout), write a partial report and exit 124.
-    The end reason is cancelled. Never reports success."""
+    The end reason is cancelled. Never reports success.
+    On POSIX, SIGUSR1 is the watchdog timeout: exit 6 so the run cap is distinguishable
+    from a cancel (124) or a crash. A process blocked in C++ still needs SIGKILL."""
     import signal
     from . import pipeline as P
 
@@ -21,6 +23,11 @@ def _install_timeout_report():
         print(f"CANCELLED during stage {rep.get('last_stage') if rep else None}", file=sys.stderr, flush=True)
         os._exit(124)
     signal.signal(signal.SIGTERM, h)
+    timeout_sig = getattr(signal, "SIGUSR1", None)
+    if timeout_sig is not None:
+        def on_watchdog_timeout(signum, frame):
+            os._exit(6)
+        signal.signal(timeout_sig, on_watchdog_timeout)
 
 
 def _keep_job_file(path: Path) -> bool:

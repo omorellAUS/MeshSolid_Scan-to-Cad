@@ -108,6 +108,14 @@ def test_impeller_uses_full_mesh_when_recognition_is_decimated(tmp_path, monkeyp
     assert len(seen["probe_fallthrough"].faces) == full_faces
     assert general.get("mesh") is not None
     assert len(general["mesh"].faces) == rec_faces
+    miss_notes = []
+    miss_path = tmp_path / "miss.json"
+    if miss_path.exists():
+        import json
+        miss_notes = json.loads(miss_path.read_text(encoding="utf-8")).get("notes") or []
+    current_notes = (CURRENT.get("rep") or {}).get("notes") or []
+    fallthrough_notes = " ".join(list(miss_notes) + list(current_notes))
+    assert "full un-decimated mesh" not in fallthrough_notes, fallthrough_notes
 
 
 def test_hub_rim_crossing_uses_wide_retry_when_spline_ends_short_of_r_te():
