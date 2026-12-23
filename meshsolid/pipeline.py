@@ -1395,8 +1395,13 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         rep["stages"]["coaxial_realign"] = realign_coaxial(regions)
         voff = float(sum(s_.get("volume_delta_mm3", 0.0) for s_ in thread_specs))
         regions0, labels0 = list(regions), labels.copy()     # before any retry releases regions
-        b = build_local(mesh, labels, regions, tol, volume_offset=voff)
-        attempts.append(b.to_json())
+        try:
+            b = build_local(mesh, labels, regions, tol, volume_offset=voff)
+            attempts.append(b.to_json())
+        except Exception as ex:  # noqa: BLE001  (record the failure honestly; auto still tries revolve / cell)
+            attempts.append({"method": "local_trim", "ok": False, "reason": f"exception: {ex}"})
+            if b is None:
+                b = _Failed(f"exception: {ex}")
         # retry: small regions whose surface yields no trimmed piece (wrong/unsupported primitive on a
         # scan) are released to the neighbours (labels -1) and the trim is redone; large ones are not
         tot_area = float(sum(r.area for r in regions))
@@ -1419,7 +1424,14 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             for rid in dids:
                 labels[labels == rid] = -1
             regions = [r for r in regions if r.id not in dids]
-            b = build_local(mesh, labels, regions, tol, volume_offset=voff)
+            try:
+                b_retry = build_local(mesh, labels, regions, tol, volume_offset=voff)
+            except Exception as ex:  # noqa: BLE001  (keep the previous failed result, record the retry failure)
+                attempts.append({"method": f"local_trim_retry{_round + 1}", "ok": False,
+                                 "reason": f"exception: {ex}",
+                                 "released_regions": sorted(int(i) for i in dids)})
+                break
+            b = b_retry
             a = b.to_json()
             a["method"] = f"local_trim_retry{_round + 1}"
             a["released_regions"] = sorted(int(i) for i in dids)
@@ -1451,7 +1463,8 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             fill_faces = rb.fill_faces
         elif b is None:
             b = rb if rb is not None else _Failed(a.get("reason", "revolve failed"))
-    if pr.builder == "cell" or (pr.builder == "auto" and not b.ok and len(prims_unique) <= pr.cell_fallback_max):
+    if pr.builder == "cell" or (pr.builder == "auto" and not (b is not None and b.ok)
+                               and len(prims_unique) <= pr.cell_fallback_max):
         try:
             b2 = build_solid(mesh, prims_unique, max_tools=pr.max_tools, seed=pr.seed)
         except Exception as ex:  # noqa: BLE001  (record the failure honestly, keep the local result)
@@ -1462,6 +1475,17 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             d = b.to_json()
             d["method"] = "cell_decomposition"
             attempts.append(d)
+    # 2.0.8 PR A: an explicit builder (cell, extrude, local, ...) that raised or produced no result left
+    # b = None, and the deviation stage below crashed with AttributeError (exit 1). Report it as a normal
+    # builder failure instead: keep the recorded attempts, use the last failed attempt's reason.
+    builder_no_result = b is None
+    if builder_no_result:
+        last_failed = next((a for a in reversed(attempts) if not a.get("ok")), None)
+        if last_failed is None:
+            last_failed = {"method": str(pr.builder), "ok": False,
+                           "reason": f"{pr.builder} builder produced no result"}
+            attempts.append(last_failed)
+        b = _Failed(str(last_failed.get("reason") or f"{pr.builder} builder produced no result"))
     # the stage reports the builder whose result `b` is (an exception attempt carries no volume)
     final = next((a for a in reversed(attempts) if "volume" in a), attempts[-1])
     # geometric tolerance gate: BRepCheck accepts edges/vertices with huge tolerances (gaps papered
@@ -1776,6 +1800,9 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             rep["status"] = "failed"
             rep["end_reason"] = "builder_failed"
             rep["failure"] = f"analytic solid construction failed ({why or (b.reason if b else '')}). No STEP written."
+            if (builder_no_result or isinstance(b, _Failed)) and not isinstance(rep.get("failure_detail"), dict):
+                rep["failure_detail"] = {"stage": "build", "builder": str(pr.builder),
+                                         "reason": str(getattr(b, "reason", "") or why)}
 
     _stage(rep, "preview")
     if preview_png:
