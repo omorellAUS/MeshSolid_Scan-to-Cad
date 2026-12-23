@@ -811,6 +811,65 @@ def _face_samples(face, lin):
     return np.vstack(pts), np.tile(w, 4)
 
 
+REGION_TRIM_DIAG_MAX = 100
+
+
+def _region_trim_diag(res, rid_index):
+    """2.0.8 PR C: one entry per region that had a trim problem (splitter failure, no kept piece,
+    invalid kept piece, or free edges nearest to it), most free edges first, then region id."""
+    split = {}
+    for f in res.split_failures:
+        try:
+            split.setdefault(int(f.get("region")), []).append(str(f.get("error", "")))
+        except (TypeError, ValueError):
+            continue
+    nop = {int(r) for r in res.regions_without_piece}
+    invalid = {}
+    for f in res.invalid_pieces:
+        try:
+            invalid[int(f.get("region"))] = invalid.get(int(f.get("region")), 0) + 1
+        except (TypeError, ValueError):
+            continue
+    near = {}
+    for k, v in (res.free_edges_near_regions or {}).items():
+        try:
+            near[int(k)] = int(v)
+        except (TypeError, ValueError):
+            continue
+    out = []
+    for rid in sorted(set(split) | nop | set(invalid) | {k for k, v in near.items() if v > 0}):
+        r = rid_index.get(rid)
+        issues = []
+        e = {"region": rid}
+        if r is not None and r.primitive is not None:
+            e["kind"] = r.primitive.kind
+        if rid in res.area_ratio:
+            e["area_ratio"] = res.area_ratio[rid]
+        if rid in split:
+            issues.append("split_failed")
+            e["split_errors"] = split[rid][:6]
+        if rid in nop:
+            issues.append("no_kept_piece")
+            d = res.no_piece_diag.get(rid) or {}
+            if "kind" not in e and d.get("kind"):
+                e["kind"] = d["kind"]
+            e["n_tools"] = d.get("n_tools")
+            pcs = d.get("pieces(area,frac,median_dist)") or []
+            e["best_frac"] = max((float(t[1]) for t in pcs), default=None)
+            e["area"] = d.get("area")
+        if rid in invalid:
+            issues.append("invalid_piece")
+            e["invalid_pieces"] = invalid[rid]
+        n_free = near.get(rid, 0)
+        if n_free > 0:
+            issues.append("free_edges")
+        e["free_edges_near"] = n_free
+        e["issues"] = issues
+        out.append(e)
+    out.sort(key=lambda d: (-d["free_edges_near"], d["region"]))
+    return out[:REGION_TRIM_DIAG_MAX]
+
+
 @dataclass
 class LocalBuildResult:
     ok: bool = False
@@ -856,6 +915,10 @@ class LocalBuildResult:
     free_edges_near_regions: dict = field(default_factory=dict)
     free_edge_midpoints: list = field(default_factory=list)
     free_edges: int = -1
+    # 2.0.8 PR C diagnostics (only written to the report when non-empty)
+    maker_volume_skipped: str = ""
+    early_exit_reason: str = ""
+    region_trim_diag: list = field(default_factory=list)
     multiple_edges: int = -1
     n_shells: int = 0
     n_solids: int = 0
@@ -866,10 +929,15 @@ class LocalBuildResult:
     seconds: float = 0.0
 
     def to_json(self):
-        return {k: v for k, v in self.__dict__.items() if k != "shape" and not k.startswith("debug_")}
+        d = {k: v for k, v in self.__dict__.items() if k != "shape" and not k.startswith("debug_")}
+        for k in ("maker_volume_skipped", "early_exit_reason", "region_trim_diag"):
+            if not d.get(k):
+                d.pop(k, None)
+        return d
 
 
-def build_local(mesh, labels, regions, tol, sew_tol=None, keep_frac=0.5, fuzzy=1e-6, tangent_tol=None, only=None, fill_max=None, setback=None, assembly="auto", volume_offset=0.0):
+def build_local(mesh, labels, regions, tol, sew_tol=None, keep_frac=0.5, fuzzy=1e-6, tangent_tol=None, only=None, fill_max=None, setback=None, assembly="auto", volume_offset=0.0,
+             prev_free_edges=None):
     t0 = time.time()
     from . import budget as _B
     cap = _B.stage_budget(_B.env_cap("MESHSOLID_LOCAL_BUDGET", 300))
@@ -1034,8 +1102,23 @@ def build_local(mesh, labels, regions, tol, sew_tol=None, keep_frac=0.5, fuzzy=1
     res.debug_kept = (list(kept), list(kept_rid))
     if not kept:
         res.reason = "no trimmed faces"
+        res.region_trim_diag = _region_trim_diag(res, rid_index)
         return res
-    if assembly in ("auto", "volume") and not res.regions_without_piece:
+    pre_sew = None
+    if (assembly in ("auto", "volume") and not res.regions_without_piece
+            and prev_free_edges is not None and prev_free_edges >= 0):
+        # 2.0.8 PR C retry early-exit: on a retry round, sew first (fast) and compare the free-edge count
+        # with the previous attempt; if it did not improve, the 6-pass MakerVolume loop is skipped.
+        # The sewed result is reused below so sewing is not repeated.
+        pre_sew = BRepBuilderAPI_Sewing(sew_tol)
+        for f in kept:
+            pre_sew.Add(f)
+        pre_sew.Perform()
+        pre_free = int(pre_sew.NbFreeEdges())
+        if pre_free > 0 and pre_free >= prev_free_edges:
+            res.maker_volume_skipped = f"free_edges did not improve ({prev_free_edges} -> {pre_free})"
+            res.early_exit_reason = res.maker_volume_skipped
+    if assembly in ("auto", "volume") and not res.regions_without_piece and not res.maker_volume_skipped:
         # General-Fuse assembly (BOPAlgo_MakerVolume): the trimmed pieces are intersected
         # together with a fuzzy tolerance, so coincident or nearly coincident boundaries become
         # shared edges, then the enclosed volumes are built. Robust at multi-blend vertices
@@ -1052,10 +1135,13 @@ def build_local(mesh, labels, regions, tol, sew_tol=None, keep_frac=0.5, fuzzy=1
         if assembly == "volume":
             res.seconds = time.time() - t0
             return res
-    sew = BRepBuilderAPI_Sewing(sew_tol)
-    for f in kept:
-        sew.Add(f)
-    sew.Perform()
+    if pre_sew is not None:
+        sew = pre_sew
+    else:
+        sew = BRepBuilderAPI_Sewing(sew_tol)
+        for f in kept:
+            sew.Add(f)
+        sew.Perform()
     shell_shape = sew.SewedShape()
     if sew.NbFreeEdges() and setback > 0:
         # multi-blend corners (several fillets meeting at one vertex) are where independent
@@ -1171,6 +1257,7 @@ def build_local(mesh, labels, regions, tol, sew_tol=None, keep_frac=0.5, fuzzy=1
         problems.append(f"{len(shells)} shells after sewing")
     if not shells:
         res.reason = "; ".join(problems)
+        res.region_trim_diag = _region_trim_diag(res, rid_index)
         return res
     if res.free_edges:
         from OCP.BRepAdaptor import BRepAdaptor_Curve
@@ -1205,6 +1292,7 @@ def build_local(mesh, labels, regions, tol, sew_tol=None, keep_frac=0.5, fuzzy=1
             res.free_edge_info = info[:600]
         except Exception as ex:  # noqa: BLE001
             res.free_edge_info = [{"error": str(ex)}]
+    res.region_trim_diag = _region_trim_diag(res, rid_index)
     if res.free_edges or len(shells) != 1:
         res.reason = "; ".join(problems)
         res.seconds = time.time() - t0

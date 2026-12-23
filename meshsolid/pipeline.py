@@ -406,6 +406,18 @@ def _stage(rep, name):
             pass
 
 
+def _attempt_free_edges(b, attempts):
+    """Free-edge count of a local_trim result / its attempt record, or None when unknown (< 0)."""
+    fe = getattr(b, "free_edges", None)
+    if fe is None and attempts:
+        fe = attempts[-1].get("free_edges")
+    try:
+        fe = int(fe)
+    except (TypeError, ValueError):
+        return None
+    return fe if fe >= 0 else None
+
+
 class _Failed:
     ok = False
     shape = None
@@ -1406,6 +1418,9 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         # scan) are released to the neighbours (labels -1) and the trim is redone; large ones are not
         tot_area = float(sum(r.area for r in regions))
         thread_ids = {s_["region"] for s_ in thread_specs if s_.get("region") is not None}
+        # 2.0.8 PR C: free-edge count of the last local_trim attempt; a retry that does not strictly
+        # lower it stops the retry rounds (further rounds would only spend the time budget)
+        prev_free_edges = _attempt_free_edges(b, attempts)
         for _round in range(pr.drop_faceless_rounds if pr.consolidate else 0):
             if b.ok:
                 break
@@ -1425,7 +1440,11 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                 labels[labels == rid] = -1
             regions = [r for r in regions if r.id not in dids]
             try:
-                b_retry = build_local(mesh, labels, regions, tol, volume_offset=voff)
+                if prev_free_edges is not None and prev_free_edges >= 0:
+                    b_retry = build_local(mesh, labels, regions, tol, volume_offset=voff,
+                                          prev_free_edges=prev_free_edges)
+                else:
+                    b_retry = build_local(mesh, labels, regions, tol, volume_offset=voff)
             except Exception as ex:  # noqa: BLE001  (keep the previous failed result, record the retry failure)
                 attempts.append({"method": f"local_trim_retry{_round + 1}", "ok": False,
                                  "reason": f"exception: {ex}",
@@ -1436,6 +1455,14 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             a["method"] = f"local_trim_retry{_round + 1}"
             a["released_regions"] = sorted(int(i) for i in dids)
             attempts.append(a)
+            if not b.ok:
+                retry_free_edges = _attempt_free_edges(b, [a])
+                if (prev_free_edges is not None and prev_free_edges >= 0 and retry_free_edges >= 0
+                        and retry_free_edges >= prev_free_edges):
+                    a["early_exit_reason"] = f"free_edges did not improve ({prev_free_edges} -> {retry_free_edges})"
+                    break
+                if retry_free_edges >= 0 and (prev_free_edges is None or retry_free_edges < prev_free_edges):
+                    prev_free_edges = retry_free_edges
     fill_faces = None
     if special and pr.builder == "auto":
         from .coaxial import realign_coaxial
