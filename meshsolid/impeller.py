@@ -8,6 +8,7 @@ plane (z = 0 at the back plane, z < 0 is impossible, the eye is at z > 0); theta
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -1250,6 +1251,58 @@ LE_ROUND_BUDGET_S = 300.0          # overall wall-clock cap on the LE rounding a
 _LE_LAST_OK = {"method": None}     # last successful LE rounding method (tried first next time)
 
 
+# ------------------------------------------------------------------ blade-trim time cap and build sub-steps
+BLADE_TRIM_TIMEOUT_S = 300.0        # per blade-trim boolean (_common of the slab / blade with the envelope)
+BLADE_TRIM_TIMEOUT_ENV = "MESHSOLID_BLADE_TRIM_TIMEOUT_S"
+
+
+def blade_trim_timeout_s(timeout=None):
+    """Seconds one blade-trim boolean may run in its worker. Argument, else MESHSOLID_BLADE_TRIM_TIMEOUT_S,
+    else 300. A value <= 0 turns the cap off (the boolean then runs inline, as before 2.0.7.2)."""
+    if timeout is None:
+        raw = os.environ.get(BLADE_TRIM_TIMEOUT_ENV, "")
+        try:
+            timeout = float(raw) if str(raw).strip() else BLADE_TRIM_TIMEOUT_S
+        except ValueError:
+            timeout = BLADE_TRIM_TIMEOUT_S
+    return float(timeout)
+
+
+def _substep(name, log=print):
+    """Start of a build sub-step: the heartbeat stage becomes 'impeller.<name>' and a start line is logged,
+    so a hang inside the sub-step names itself (the heartbeat used to stay at 'impeller' after 'hub revolved')."""
+    try:
+        from .pipeline import CURRENT
+        rp = CURRENT.get("report_path")
+        if rp:
+            from .heartbeat import set_stage
+            set_stage(rp, f"impeller.{name}")
+    except Exception:  # noqa: BLE001
+        pass
+    log(f"[impeller] start {name}")
+
+
+def _blade_trim_common(a, b, log=print, step="blade_trim"):
+    """_common(a, b) for the blade trim, run in a killable worker with the blade-trim time cap.
+    Same result as _common(a, b) (same shape, same _COMMON_LAST method). On timeout the worker's process
+    tree is killed and BladeTrimTimeout (builder_failed, exit 4) is raised."""
+    timeout = blade_trim_timeout_s()
+    if timeout <= 0:
+        return _common(a, b)
+    from .occ_child import common_in_child
+    from .errors import BladeTrimTimeout
+    try:
+        out, method, err = common_in_child(a, b, timeout)
+    except TimeoutError:
+        log(f"[impeller] {step}: blade trim boolean exceeded {timeout:g} s; worker process tree killed")
+        raise BladeTrimTimeout(timeout, step) from None
+    if err:
+        # the boolean raised inside the worker: same outcome as raising inline
+        raise RuntimeError(f"impeller blade trim ({step}) failed in worker: {err}")
+    _COMMON_LAST["method"] = method
+    return out
+
+
 def _blade(spec, env, rb, le_round=True, log=print):
     """Blade solid = slab trimmed by the envelope, with the leading-edge round in the eye plane.
     The round may be put on the slab cut only by the eye plane: there the two LE edges run across the
@@ -1260,16 +1313,19 @@ def _blade(spec, env, rb, le_round=True, log=print):
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
     from OCP.BRepCheck import BRepCheck_Analyzer
     F = spec.frame
+    _substep(getattr(spec, "_step_prefix", "") + "blade_slab", log)
     slab, _ = blade_slab(spec)
     sv = {"slab_valid": bool(BRepCheck_Analyzer(slab).IsValid())}
     le = getattr(spec, "le_round", None)
+    _substep(getattr(spec, "_step_prefix", "") + "blade_trim", log)
     if not (le_round and le and le["rho"] > 0.1):
-        return _common(slab, env), sv | {"ok": False, "method": "none",
+        return _blade_trim_common(slab, env, log), sv | {"ok": False, "method": "none",
                                                             "reason": "no LE round estimated" if le_round else "disabled"}
     rho = min(le["rho"], 0.9 * le["half_t"])
     attempts = []
     big = 2.0 * spec.r_te
-    blade = _common(slab, env)
+    blade = _blade_trim_common(slab, env, log)
+    _substep(getattr(spec, "_step_prefix", "") + "le_round", log)
     import time as _time
     t0 = _time.time()
     budget = float(getattr(spec, "le_budget_s", LE_ROUND_BUDGET_S))
@@ -1295,11 +1351,14 @@ def _blade(spec, env, rb, le_round=True, log=print):
             if over():
                 return None
             try:
-                v_sharp = U_volume(_common(blade_slab(spec, le_rho=f_ * rho, le_apply=False)[0], env))
+                v_sharp = U_volume(_blade_trim_common(blade_slab(spec, le_rho=f_ * rho, le_apply=False)[0], env, log, "le_round"))
                 slab_r, _ = blade_slab(spec, le_rho=f_ * rho)
-                b_ = _common(slab_r, env)
+                b_ = _blade_trim_common(slab_r, env, log, "le_round")
                 ok = (not b_.IsNull()) and _BA(slab_r).IsValid() and _BA(b_).IsValid() and 0.95 * v_sharp < U_volume(b_) < v_sharp
             except Exception as ex_:  # noqa: BLE001
+                from .errors import BladeTrimTimeout
+                if isinstance(ex_, BladeTrimTimeout):
+                    raise
                 attempts.append({"stage": "sheet_round", "rho": f_ * rho, "ok": False, "error": str(ex_)})
                 continue
             attempts.append({"stage": "sheet_round", "rho": f_ * rho, "ok": bool(ok),
@@ -1324,14 +1383,14 @@ def _blade(spec, env, rb, le_round=True, log=print):
             return None
         cut = _revolve_profile(F, [("line", (0.1, -50.0), (big, -50.0)), ("line", (big, -50.0), (big, spec.z_le)),
                                    ("line", (big, spec.z_le), (0.1, spec.z_le)), ("line", (0.1, spec.z_le), (0.1, -50.0))])
-        slab_c = _common(slab, cut)
+        slab_c = _blade_trim_common(slab, cut, log, "le_round")
         for f_ in (1.0, 0.5):
             if over():
                 return None
             s_, inf = _round_plane_edges(slab_c, F, spec.z_le, f_ * rho, log, timeout=60)
             attempts.append({"stage": "pre_trim"} | inf)
             if inf.get("ok"):
-                b = _common(s_, env)
+                b = _blade_trim_common(s_, env, log, "le_round")
                 if not b.IsNull() and BRepCheck_Analyzer(b).IsValid() and U_volume(b) > 0:
                     return b, sv | inf | {"method": "pre_trim", "attempts": attempts}
                 attempts[-1]["trim_failed"] = True
@@ -1535,8 +1594,10 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
                 ("curve", hub_rz[::-1]),
                 ("line", (r_f, zf), (rb, zf)),
                 ("line", (rb, zf), (rb, 0.0))]
+    _substep("hub_revolve", log)
     hub = _revolve_profile(F, prof)
     log(f"[impeller] hub revolved ({time.time() - t0:.1f}s): front face z {zf:.3f} r {r_f:.3f}, rim z {z_te:.3f}")
+    _substep("envelope", log)
     sh = _rz_poly(S, 0.0, 1.0)
     # inner trim of the blade: buried 1 mm inside the hub nose at the eye plane (the hub only grows in r
     # below it), so the blade's eye-plane top ends inside the hub where it is still full thickness
@@ -1559,6 +1620,7 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
     log(f"[impeller] blade trimmed ({time.time() - t0:.1f}s)")
     fslab = None
     if use_floor:
+        _substep("floor_slab", log)
         fs = floor_slab(spec, floor_delta)
         fslab = fuse_prof.call("common_floor_envelope", lambda: BRepAlgoAPI_Common(fs, env).Shape())
         log(f"[impeller] floor slab ({time.time() - t0:.1f}s) vol {U_volume(fslab):.1f}")
@@ -1575,6 +1637,7 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
     if fslab is not None:
         # staged: the floor slabs first (they do not touch each other), then the blades (one compound
         # with overlapping blades and floors does not fuse correctly)
+        _substep("fuse_hub_floors", log)
         hf = fuse_prof.call("fuse_hub_floors", lambda: BRepAlgoAPI_Fuse(hub, pattern(fslab)).Shape())
         log(f"[impeller] hub + floors ({time.time() - t0:.1f}s) valid={one_valid(hf)}")
         if one_valid(hf):
@@ -1593,17 +1656,22 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
             # the splitter from its own side fit (thinner/different from the full blade); its LE is cut
             # sharp at p_split, so no LE round on its slab
             import copy as _copy
-            sspec = _copy.copy(spec); sspec.sides = spec.sides_splitter
+            sspec = _copy.copy(spec); sspec.sides = spec.sides_splitter; sspec._step_prefix = "splitter_"
             try:
                 sb_, _ = _blade(sspec, env, rb, False, log)
                 if sb_ is not None and not sb_.IsNull() and U_volume(sb_) > 1.0:
-                    sblade = _common(sb_, cut_); s_sides = "own family side fit"
+                    _substep("splitter_cut", log)
+                    sblade = _blade_trim_common(sb_, cut_, log, "splitter_cut"); s_sides = "own family side fit"
             except Exception as e:  # noqa: BLE001
+                from .errors import BladeTrimTimeout
+                if isinstance(e, BladeTrimTimeout):
+                    raise
                 s_sides = f"full-blade side fit (own fit failed: {type(e).__name__}: {e})"
             if sblade is None or sblade.IsNull() or U_volume(sblade) <= 1e-6:
                 sblade = None
         if sblade is None:
-            sblade = _common(blade, cut_)
+            _substep("splitter_cut", log)
+            sblade = _blade_trim_common(blade, cut_, log, "splitter_cut")
         split_info = {"n_full": fam["n_full"], "n_splitter": fam["n_splitter"], "p_split": fam["p_split"],
                       "splitter_parity": fam["splitter_parity"], "full_blade_volume": U_volume(blade),
                       "splitter_blade_volume": U_volume(sblade), "splitter_le": "sharp (cut at the LE line)",
@@ -1625,6 +1693,7 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
             how = "classic"
         spec.info["fuse_fast"] = {"requested": bool(fuse_fast), "used": how}
         return shape_f
+    _substep("fuse_blades", log)
     shape = fuse_prof.call("fuse_base_blades", _fuse_base_blades)
     log(f"[impeller] fused ({time.time() - t0:.1f}s) valid={BRepCheck_Analyzer(shape).IsValid()}")
     log("[impeller] fuse profile\n" + fuse_prof.format_table())
