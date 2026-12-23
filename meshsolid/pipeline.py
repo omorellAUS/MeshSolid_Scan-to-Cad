@@ -1033,11 +1033,27 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                 rep, shape = run_impeller(impeller_mesh, rep, pr, tol, accept_rms, accept_p95, out_step, deviation_ply,
                                           preview_png, input_path, measurements, pr.notes, nb, pinfo)
             except Exception as ex:  # noqa: BLE001
-                from .errors import BuilderFailed
+                from .errors import BladeTrimTimeout, BuilderFailed
                 rep = rep_before
                 if isinstance(ex, BuilderFailed):
                     rep["end_reason"] = "builder_failed"
                     rep["failure_detail"] = {"stage": ex.stage, "builder": ex.builder, "reason": ex.reason}
+                if isinstance(ex, BladeTrimTimeout):
+                    # the blade-trim worker was killed at its cap: stop with builder_failed (exit 4) instead of
+                    # spending the general method's time on a part the impeller builder already recognised
+                    rep["status"] = "failed"
+                    rep["failure"] = f"impeller blade trim stopped: {ex.reason}. No STEP written."
+                    rep["blade_trim_timeout"] = {"timeout_s": ex.timeout_s, "step": ex.step}
+                    rep.setdefault("impeller", {})
+                    if isinstance(rep["impeller"], dict):
+                        rep["impeller"]["blade_trim_timeout"] = {"timeout_s": ex.timeout_s, "step": ex.step}
+                    _recogniser(rep, "impeller", "failed", ex, blades=nb, fell_through_to="none (blade-trim time cap)")
+                    rep["seconds"] = time.time() - t0
+                    print(f"FAILURE: {rep['failure']}", file=sys.stderr, flush=True)
+                    _stage(rep, "done")
+                    if report_path:
+                        _save_report(rep, report_path)
+                    return rep, None, mesh, [], np.zeros(len(mesh.faces), int)
                 _recogniser(rep, "impeller", "failed", ex, blades=nb,
                             fell_through_to="none (Part type Impeller)" if pr.impeller == "on" else "gear / screw / prismatic")
                 if pr.impeller == "on":
