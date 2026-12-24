@@ -98,6 +98,41 @@ def prune_job_folder(report_path, preview_path=None, deviation_ply_path=None):
     return deleted
 
 
+def _join_kept(items):
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def format_prune_line(deleted, report_path):
+    """The `pruned:` log line, or None when nothing was deleted.
+
+    The "kept ..." clause only names categories that actually exist in the job folder
+    after pruning, so a failed run with no STEP does not claim a STEP was kept.
+    """
+    if not deleted:
+        return None
+    kept = []
+    if report_path:
+        report = Path(report_path)
+        folder = report.parent
+        if folder.is_dir():
+            files = [p for p in folder.iterdir() if p.is_file()]
+            names = [p.name.lower() for p in files]
+            if any(n.endswith((".step", ".stp")) for n in names):
+                kept.append("STEP")
+            if report.is_file() or any(_keep_job_file(p) and n.endswith(".json") for p, n in zip(files, names)):
+                kept.append("reports")
+            if any(n.endswith(".png") and "preview" in n and _keep_job_file(p) for p, n in zip(files, names)):
+                kept.append("previews")
+            if any(n.endswith(".log") for n in names):
+                kept.append("logs")
+    line = f"pruned: deleted {len(deleted)} file(s)"
+    if kept:
+        line += f"; kept {_join_kept(kept)}"
+    return line
+
+
 def format_build_line(rep) -> str:
     """One log line. Impeller builds used to print solids=None; the count lives on the build record."""
     b = dict((rep.get("stages") or {}).get("build") or {})
@@ -302,8 +337,9 @@ def main(argv=None):
         print("  measure", c)
     if a.report:
         deleted = prune_job_folder(a.report, a.preview, a.deviation_ply)
-        if deleted:
-            print(f"pruned: deleted {len(deleted)} file(s); kept STEP, reports and logs")
+        line = format_prune_line(deleted, a.report)
+        if line:
+            print(line)
     from .exitcodes import exit_code
     return exit_code(rep)
 
