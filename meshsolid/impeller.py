@@ -52,9 +52,24 @@ def _basis(u):
     return e1, np.cross(u, e1)
 
 
+_WEIGHT_SUM_MIN = 1e-12
+
+
+def _weights_usable(w):
+    """True when weights can be normalised: non-empty, all finite, and a finite sum above _WEIGHT_SUM_MIN."""
+    w = np.asarray(w, float)
+    if w.size == 0 or not np.all(np.isfinite(w)):
+        return False
+    total = float(w.sum())
+    return bool(np.isfinite(total) and total > _WEIGHT_SUM_MIN)
+
+
 def find_frame(C, N, A):
     """Axis from the large flat back face (area-weighted plane fit of the dominant axial-normal faces at
-    the axial extreme that carries the outer rim) and the rim circle; u points from the back to the eye."""
+    the axial extreme that carries the outer rim) and the rim circle; u points from the back to the eye.
+    Raises ValueError (insufficient data) instead of dividing by a zero / near-zero weight sum."""
+    if not _weights_usable(A):
+        raise ValueError("insufficient data for impeller frame: total face area is zero or not finite")
     c = np.average(C, axis=0, weights=A)
     X = C - c
     w, E = np.linalg.eigh(np.cov(X.T, aweights=A))
@@ -73,9 +88,15 @@ def find_frame(C, N, A):
     _, sg, kb = best
     # plane fit on the back-face faces (all radii at that level: back face incl. any flat cap)
     zz = sg * z0
+    # 2.0.9 PR 1: no axial-normal rim faces (e.g. l_bracket) left kb empty, and the weighted mean below
+    # raised ZeroDivisionError ("Weights sum to zero, can't be normalized"). Not a rotor: say so.
+    if not kb.any() or not _weights_usable(A[kb]):
+        raise ValueError("insufficient data for impeller frame: no axial back-face candidates at the rim")
     zb = np.median(zz[kb])
     kb = (np.abs(N @ u0) > 0.95) & (np.abs(zz - zb) < 0.5)
     for _ in range(3):
+        if not _weights_usable(A[kb]):
+            raise ValueError("insufficient data for impeller frame: back-face plane fit has no weighted faces")
         cb = np.average(C[kb], axis=0, weights=A[kb])
         _, _, Vt = np.linalg.svd((C[kb] - cb) * np.sqrt(A[kb])[:, None], full_matrices=False)
         nb = Vt[2] * np.sign(Vt[2] @ (sg * u0))
@@ -998,14 +1019,43 @@ def _P(x):
     return gp_Pnt(*map(float, x))
 
 
+# Consecutive profile points closer than this (mm) are merged before OCC B-spline construction. OCC's
+# confusion tolerance is 1e-7; anything at or below it cannot define a usable knot interval.
+_BSPLINE_POINT_TOL = 1e-7
+
+
+class BSplineProfileError(RuntimeError):
+    """A profile B-spline could not be built (too few distinct points, or OCC refused the knots)."""
+
+
+def _dedupe_profile_points(P3, tol=_BSPLINE_POINT_TOL):
+    """Drop non-finite points and consecutive points closer than tol (endpoints kept)."""
+    P = np.asarray(P3, float).reshape(-1, 3)
+    P = P[np.all(np.isfinite(P), axis=1)]
+    if len(P) < 2:
+        return P
+    keep = np.r_[True, np.linalg.norm(np.diff(P, axis=0), axis=1) > tol]
+    return P[keep]
+
+
 def _bspline_curve(P3, tol=1e-4):
     from OCP.collections import Array1_gp_Pnt as TColgp_Array1OfPnt
     from OCP.GeomAPI import GeomAPI_PointsToBSpline
     from OCP.GeomAbs import GeomAbs_C2
+    P3 = _dedupe_profile_points(P3)
+    if len(P3) < 2:
+        raise BSplineProfileError(
+            f"BSpline profile has fewer than 2 distinct points after removing points closer than {_BSPLINE_POINT_TOL:g} mm")
     arr = TColgp_Array1OfPnt(1, len(P3))
     for i, p in enumerate(P3):
         arr.SetValue(i + 1, _P(p))
-    return GeomAPI_PointsToBSpline(arr, 3, 8, GeomAbs_C2, tol).Curve()
+    try:
+        curve = GeomAPI_PointsToBSpline(arr, 3, 8, GeomAbs_C2, tol).Curve()
+    except Exception as ex:  # noqa: BLE001  (OCC Standard_ConstructionError is not a Python RuntimeError)
+        raise BSplineProfileError(f"BSpline curve construction failed: {type(ex).__name__}: {ex}") from ex
+    if curve is None:
+        raise BSplineProfileError("BSpline curve construction returned no curve")
+    return curve
 
 
 def _bspline_surface(G, tol=2e-3):
@@ -1674,7 +1724,13 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
                 ("line", (r_f, zf), (rb, zf)),
                 ("line", (rb, zf), (rb, 0.0))]
     _substep("hub_revolve", log)
-    hub = _revolve_profile(F, prof)
+    try:
+        hub = _revolve_profile(F, prof)
+    except BSplineProfileError as ex:
+        # 2.0.9 PR 1: stage1 failed here with Standard_ConstructionError "BSpline curve: Knots interval
+        # values too close"; report a named builder failure instead
+        from .errors import BuilderFailed
+        raise BuilderFailed("impeller", "hub_revolve", f"hub profile BSpline: {ex}") from ex
     log(f"[impeller] hub revolved ({time.time() - t0:.1f}s): front face z {zf:.3f} r {r_f:.3f}, rim z {z_te:.3f}")
     _substep("envelope", log)
     sh = _rz_poly(S, 0.0, 1.0)
@@ -1724,7 +1780,11 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
         else:
             spec.info["floor_fuse_failed"] = True
             fslab = None
-            hub = _revolve_profile(F, prof_plain)       # back to the plain revolved hub
+            try:
+                hub = _revolve_profile(F, prof_plain)   # back to the plain revolved hub
+            except BSplineProfileError as ex:
+                from .errors import BuilderFailed
+                raise BuilderFailed("impeller", "hub_revolve", f"hub profile BSpline: {ex}") from ex
             base = hub
     fam = getattr(spec, "families", None)
     split_info = None
