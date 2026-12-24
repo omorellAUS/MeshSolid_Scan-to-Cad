@@ -1,3 +1,35 @@
+# MeshSolid 2.0.8
+
+Builder hardening on 2.0.7.2. Not a release.
+
+- PR #28: impeller blade sub-step heartbeats and start lines, and a killable 300 s blade-trim cap (exit 4).
+- PR #29: a builder exception or `b is None` is reported as a structured `builder_failed` (exit 4).
+- PR #30: `local_trim` retry and `maker_volume` exit early when free edges do not improve, and per-region trim diagnostics (`region_trim_diag`) are saved in the report.
+- PR #31: the `pruned:` line names only the files actually deleted and the categories actually kept.
+- PR #32: impeller hardening (spline-fit fallback and grid capture, impeller stage limits, confident-probe clean stop in `auto`, `--tol` wiring).
+- PR #33 (`da6f2d6`): synthetic basic-parts matrix (`tests/test_208_basic_parts_matrix.py`).
+
+Stage 0 Windows matrix on main @ `da6f2d6` (24 Dec 2026):
+
+- `orphan_check`: 0 real `meshsolid`/`occ_child` survivors after `taskkill /F /T`. The 1 listed PID was the venv launcher stub of the check script itself.
+- `stage3`: ok, STEP written, rms=0.0609, p95=0.1172.
+- `x2b1941`: ok, STEP written, rms=0.1056, p95=0.1520 (624.4 s).
+- `pinion_a`: rejected by gate, rms=0.7444, p95=0.1412.
+- `bracket` (`LIGHT_BRACKET`): early exit, `builder_failed` (exit 4) in 232.8 s.
+- `cummins` (`CUMMINS_IMPELLER`): stopped by the 300 s blade-trim cap, `builder_failed` (exit 4).
+- `bracket_cell_nf` (`builder=cell`, `freeform=False`): `cell_decomposition` hit its 240 s budget, `builder_failed` (exit 4). Turning `freeform` off does not rescue `cell_decomposition`.
+- `stage1`: `builder_failed` (exit 4), `hub_revolve` raised `Standard_ConstructionError: BSpline curve: Knots interval values too close`.
+
+Queued for Stage 1 (2.0.9):
+
+- PR B: `bspline`/pre-check gating for the `cell` builder.
+- `stage1` `hub_revolve` BSpline knot-interval failure.
+- Non-fatal `l_bracket` `impeller_probe` `ZeroDivisionError: Weights sum to zero, can't be normalized`.
+
+### Shipped files
+
+Shipped files: none
+
 # MeshSolid 2.0.7.2
 
 Builder error fixes on 2.0.7.1. Not a release.
