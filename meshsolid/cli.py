@@ -43,7 +43,7 @@ def _keep_job_file(path: Path) -> bool:
         return True
     if name.endswith(".png") and "preview" in name:
         return True
-    if name.endswith(".json") and "report" in name:
+    if name.endswith(".json") and ("report" in name or "manifest" in name):
         return True
     return False
 
@@ -67,7 +67,11 @@ def prune_job_folder(report_path, preview_path=None, deviation_ply_path=None):
             pass
         return _keep_job_file(p)
 
-    reports = [p for p in folder.iterdir() if p.is_file() and keep(p) and p.suffix.lower() == ".json"]
+    reports = [
+        p for p in folder.iterdir()
+        if p.is_file() and keep(p) and p.suffix.lower() == ".json"
+        and "manifest" not in p.name.lower()
+    ]
     single = len(reports) <= 1
     deleted = []
     targets = []
@@ -335,6 +339,8 @@ def main(argv=None):
         print("FAILURE:", rep["failure"])
     for c in rep.get("measurement_checks", []):
         print("  measure", c)
+    for tline in ((rep.get("triage_summary") or {}).get("lines") or []):
+        print(tline)
     if a.report:
         deleted = prune_job_folder(a.report, a.preview, a.deviation_ply)
         line = format_prune_line(deleted, a.report)
