@@ -613,6 +613,7 @@ is not agent time, so the 3 h timebox holds.
 - 2026-12-09: diagnostic baseline runs exempted from the diagnostic-fail rule; parts without 10% headroom pinned with a flag; Cummins vane column made conditional; baseline work put first in the 2.0.7 timebox.
 - 2026-12-15: two replans signed off by Olly (9 Dec additional features, amended; 15 Dec post-2.0.6 tests, rev 4). 2.0.7 split into 2.0.7 to 2.0.10.
 - 2026-12-24: status section added for the 24 Dec 2026 build roadmap: Stage 0 (2.0.8) marked done (tagged 2.0.8 at 7067842, release published) with the Stage 0 Windows verification results; Stage 1 (2.0.9) recorded as next / active gate, not started. Frozen sections and signed-off replans unchanged.
+- 2026-12-24: 24 Dec 2026 status section updated to the replanned Stage 1 (2.0.9) to Stage 3 (2.1.x) plan: Stage 1 (2.0.9) split into PR 1 (numeric guards: stage1 hub_revolve BSpline knot-interval guard and l_bracket impeller_probe ZeroDivisionError), PR 2 (PR B routing lock: bspline / pre-check gating) and PR 3 (manifest.json choke-point bundle, compact triage summary, and pre-B-Rep hygiene gate kept in 2.0.9); crease-preserving denoising moved deliberately from 2.0.9 to 2.1.0 into Stage 2 (2.1.0); Stage 0 (2.0.8) results filled in with the full Windows matrix. Frozen sections and signed-off replans unchanged.
 
 ## Build roadmap status, 24 Dec 2026 (Stage 0 done, Stage 1 next)
 
@@ -620,8 +621,12 @@ This section records the status of the 24 Dec 2026 build roadmap (Stages 0 to 3)
 status record only. It does not change the frozen sections or the signed-off replans above,
 and any change to those still needs a replan that Olly signs off.
 
-Sequence: Stage 0 (2.0.8 gate) -> Stage 1 (2.0.9) -> Stage 2 (2.1.0) -> Stage 3 (2.1.x).
-Active stage: Stage 1 is the next gate and has not started.
+Sequence: Stage 0 (2.0.8, DONE) -> Stage 1 (2.0.9, NEXT) -> Stage 2 (2.1.0, BACKLOG) -> Stage 3 (2.1.x, BACKLOG).
+Active stage: Stage 1 (2.0.9) is the next gate and has not started.
+Updated 24 Dec 2026 to the replanned 2.0.9 PR stack: Stage 1 is split into PR 1 (numeric
+guards), PR 2 (PR B routing lock) and PR 3 (manifest.json choke-point bundle, compact
+triage summary and pre-B-Rep hygiene gate, kept in 2.0.9); crease-preserving denoising
+moved deliberately from 2.0.9 to 2.1.0.
 
 ### Strategy carried over from the 24 Dec 2026 roadmap
 
@@ -648,39 +653,89 @@ Choke points, each a typed pause state backed by a manifest.json evidence pack a
 
 - Tagged 2.0.8 at 706784261a34d89ee3014d89fed0dd1bc552aff0 (main after PR #34, the 2.0.8 release prep).
 - GitHub release published with MeshSolid-2.0.8-windows.zip (612,467 bytes, SHA-256 461cb42db733f46158287d49bfc2cfc8ed1f0012b19bf6e91d82907db529c8c7).
-- Foundation: PR #28 (blade sub-step heartbeats, 300 s killable blade-trim cap), PR #29 (builder exception / b=None guard), PR #30 (local_trim retry / maker_volume early exit + region_trim_diag), PR #31 (pruned: line gated on files actually deleted / kept), PR #32 (impeller hardening), PR #33 (synthetic basic-parts matrix, da6f2d6).
+- Merged foundation PRs:
+  - PR #28 (BladeTrimTimeout 300 s cap)
+  - PR #29 (builder_failed guard)
+  - PR #30 (local_trim_retry early exit + region_trim_diag)
+  - PR #31 (honest pruned: output)
+  - PR #32 (impeller hardening / _GridInterp2 / --tol)
+  - PR #33 (4-fixture synthetic basic-parts matrix, 39/39 passed, da6f2d6)
+  - PR #34 (2.0.8 release prep)
+  - PR #35 (ROADMAP.md sync)
 
-Stage 0 Windows verification (main @ da6f2d6, 24 Dec 2026):
+Stage 0 Windows verification matrix (main @ da6f2d6, 24 Dec 2026, 80 min):
 
 | Check | Result |
 |---|---|
-| orphan_check | 0 real meshsolid / occ_child survivors after taskkill /F /T |
-| stage3 | ok, rms=0.0609, p95=0.1172 |
-| x2b1941 | ok, rms=0.1056, p95=0.1520 |
-| pinion_a | rms=0.7444, p95=0.1412, rejected_by_gate (exit 3) |
-| bracket | early exit, 232.8 s, builder_failed (exit 4) |
-| cummins | 300 s blade-trim cap, 339.7 s, builder_failed (exit 4) |
-| bracket_cell_nf | PR B outcome: 327.8 s, builder_failed (exit 4); turning freeform off does not rescue cell_decomposition |
-| stage1 | 918.6 s, builder_failed (exit 4), hub_revolve BSpline knot-interval failure |
+| orphan_check | PASS, 0 real meshsolid / occ_child survivors after taskkill /F /T (PID 7024 was the launcher shim) |
+| bracket_cell_nf | builder_failed (exit 4), 327.8 s, 96/1,400 cells; settled PR B for 2.0.9 |
+| cummins | builder_failed (exit 4), 339.7 s vs 600 s cap; PR #28 verified |
+| bracket | builder_failed (exit 4), 232.8 s vs 527.1 s; PR #30 2.3x faster |
+| pinion_a | rejected_by_gate (exit 3), 1,059.9 s, rms=0.7444, p95=0.1412; queued for 2.1.0 |
+| stage3 | ok (exit 0), 738.9 s, stage3.step, rms=0.0609, p95=0.1172 |
+| x2b1941 | ok (exit 0), 624.4 s vs 1,768.1 s, x2b1941.step, 2.8x faster, rms=0.1056, p95=0.1520 |
+| stage1 | builder_failed (exit 4), 918.6 s, hub_revolve BSpline knot-interval error; queued for 2.0.9 PR 1 |
+
+Released:
+
+- Lightweight tag 2.0.8 (7067842) published with MeshSolid-2.0.8-windows.zip.
+- Stray release-note line trimmed on the GitHub release page.
 
 ### Stage 1 (2.0.9): NEXT / ACTIVE GATE (locked, not started)
 
-- PR B: bspline / pre-check gating (bracket_cell_nf failed, so the roadmap's failure branch applies).
-- manifest.json choke-point evidence bundle: status, end_reason, exit_code, region_trim_diag outliers, stats[sg]["grid_capture"] .npz paths, intake metrics, optional viewport / deviation render paths.
-- stage1 hub_revolve BSpline knot-interval guard.
-- l_bracket impeller_probe ZeroDivisionError ("Weights sum to zero, can't be normalized").
-- Also in the 24 Dec 2026 Stage 1 scope: compact triage summary (worst free_edges, split_failed, no_kept_piece, capture paths), pre-B-Rep hygiene gate (component count, open boundary edges, normal / winding consistency, self-intersection flags), crease-preserving denoising for brackets and blocks.
+Routing lock, numeric guards and evidence bundle, split into three PRs, one change per PR,
+each stopping at its own [GATE].
 
-### Stage 2 (2.1.0): typed toolkit, gears/pinions and bounded critique-retry (backlog)
+**PR 1 -- Numeric guards (smallest, highest-ROI):**
 
-- Typed, idempotent toolkit actions (intake_check, remesh_crease, sdf_heal, build_candidate, quarantine_region, tune_tol, hybrid_export, verify_solid) returning structured JSON and artifact paths.
-- Gear / pinion gating: separate tooth-flank and fillet rms / p95 gates calibrated from PINION_A, post-boolean solid checks, parametric-handoff routing.
-- Bounded critique-retry: at most 1-2 targeted passes honouring the prev_free_edges early exit, isolating the dominant failing region before pausing at a choke point.
-- Impeller fidelity pass: benchmark --tol blade rms / deviation on real impellers and validate the _GridInterp2 fallback on captured .npz grids.
+- hub_revolve BSpline knot-interval guard (stage1): validate / deduplicate knot spacing before
+  OCC BSpline curve construction and fail cleanly with a clear builder_failed reason.
+- impeller_probe zero-weight guard (l_bracket): fix the non-fatal ZeroDivisionError
+  ("Weights sum to zero, can't be normalized").
+- Exit bar: targeted unit / fixture tests pass; zero regressions on test_208_basic_parts_matrix.py.
+
+**PR 2 -- PR B routing lock:**
+
+- Route freeform / B-spline regions via bspline / pre-check gating (not freeform=False into
+  cell_decomposition), logging why cell_decomposition was skipped or capped.
+- Exit bar: LIGHT_BRACKET (builder="cell") routes deterministically without burning the 240 s
+  cell budget.
+
+**PR 3 -- manifest.json choke-point bundle, hygiene intake and compact triage:**
+
+- Emit versioned manifest.json: status, end_reason, exit_code, top region_trim_diag outliers,
+  stats[sg]["grid_capture"] .npz paths, and optional viewport / deviation render paths.
+- Pre-B-Rep hygiene gate [KEPT IN 2.0.9]: populate intake metrics (component count, open
+  boundary edges, normal / winding consistency, self-intersection flags) directly in
+  manifest.json so bad scans are flagged before expensive OCC passes.
+- Compact triage summary: worst free_edges, split_failed, no_kept_piece and capture paths
+  printed in the CLI / log summary.
+- Low-priority docs note: optionally trim "Builder hardening on 2.0.7.2. Not a release." from
+  CHANGELOG.md during 2.0.9 release prep.
+
+### Stage 2 (2.1.0): typed toolkit, gears/pinions, denoising and bounded retry (backlog)
+
+- Crease-preserving denoising [MOVED DELIBERATELY FROM 2.0.9]: smooth flat / noisy interior
+  patches while locking sharp dihedral edges for brackets and blocks, gated by opt-in / intake
+  hygiene flags.
+- Typed, idempotent toolkit actions: intake_check, remesh_crease, sdf_heal, build_candidate,
+  quarantine_region, tune_tol, hybrid_export, verify_solid.
+- Gear / pinion gating (PINION_A track): separate tooth-flank / fillet rms and p95 acceptance
+  gates calibrated from PINION_A, plus explicit handoff_parametric signalling when machined
+  tolerances miss.
+- Bounded critique-retry policy: cap retries at 1-2 targeted passes honouring the
+  prev_free_edges early exit and isolating only the dominant failing region.
+- Impeller fidelity pass: benchmark --tol blade rms / deviation on STAGE3 and x2b1941, and
+  validate the _GridInterp2 fallback on captured .npz grids.
 
 ### Stage 3 (2.1.x): supervisor loop, batch resilience and explicit boundaries (backlog)
 
-- LLM / CAD-UI supervisor loop: read manifest.json and renders, classify the failure, select one schema-validated toolkit action (or parametric_rebuild_required / quarantine), log action, rationale and before / after metrics.
-- Quarantine and pre-repair routing: auto-route severely damaged or non-manifold meshes to pre-remesh / SDF repair before MakerVolume.
-- Automated Windows teardown tests for CUMMINS_IMPELLER and forced cancellation.
-- Permanently out of the analytic B-Rep solver path: non-mechanical / architectural / freeform meshes, mating fits, un-scanned threads.
+- LLM / CAD-UI supervisor loop: reads manifest.json and CAD-UI renders, selects one
+  schema-validated toolkit action, and logs action, rationale and before / after metrics.
+- Quarantine and hybrid partial export: auto-route severely damaged or non-manifold meshes to
+  pre-remesh / SDF repair, and allow valid sub-solids plus quarantined unstitched shells to
+  export cleanly.
+- Automated Windows teardown tests: process-tree and timeout regression coverage
+  (taskkill /F /T parity) for CUMMINS_IMPELLER and forced cancellation.
+- Explicit scope boundaries: non-mechanical / architectural / residential extension / freeform
+  meshes, mating fits and un-scanned threads stay permanently out of the analytic B-Rep solver path.
