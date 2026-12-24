@@ -612,3 +612,75 @@ is not agent time, so the 3 h timebox holds.
 - 2026-12-09: pinned class defined with 10% headroom and computed offline from diagnostic baseline runs; Stage 3 baseline is the fillet-ladder run; Cummins and kk-and-k-s1 exceptions written in; 2.0.3 precondition reworded as unverified.
 - 2026-12-09: diagnostic baseline runs exempted from the diagnostic-fail rule; parts without 10% headroom pinned with a flag; Cummins vane column made conditional; baseline work put first in the 2.0.7 timebox.
 - 2026-12-15: two replans signed off by Olly (9 Dec additional features, amended; 15 Dec post-2.0.6 tests, rev 4). 2.0.7 split into 2.0.7 to 2.0.10.
+- 2026-12-24: status section added for the 24 Dec 2026 build roadmap: Stage 0 (2.0.8) marked done (tagged 2.0.8 at 7067842, release published) with the Stage 0 Windows verification results; Stage 1 (2.0.9) recorded as next / active gate, not started. Frozen sections and signed-off replans unchanged.
+
+## Build roadmap status, 24 Dec 2026 (Stage 0 done, Stage 1 next)
+
+This section records the status of the 24 Dec 2026 build roadmap (Stages 0 to 3). It is a
+status record only. It does not change the frozen sections or the signed-off replans above,
+and any change to those still needs a replan that Olly signs off.
+
+Sequence: Stage 0 (2.0.8 gate) -> Stage 1 (2.0.9) -> Stage 2 (2.1.0) -> Stage 3 (2.1.x).
+Active stage: Stage 1 is the next gate and has not started.
+
+### Strategy carried over from the 24 Dec 2026 roadmap
+
+Representation strategy: route each rebuild problem to the representation and tool best
+suited to it, keeping STEP / B-Rep as the final export target.
+
+1. Pre-repair / topology healing: SDF / voxel narrow-band level sets for topology closure
+   only, never final dimensions; project recognised planes and cylinders back to raw scan points.
+2. Feature-preserving surface prep: dual contouring, crease-preserving denoising, quad-dominant remesh.
+3. Prismatic and turned rebuilds: parametric feature recipes (planes, cylinders, bores, bolt circles, extrusions).
+4. Rotating and organic parts: curve-network / lofted skeletons and .npz grid captures (_GridInterp2).
+5. Gears and pinions: measurement extraction (pitch, module, bore, tooth count), then parametric CAD recreation.
+6. Hybrid / partial export: valid closed sub-solids exported alongside quarantined unstitched shells.
+7. Orchestration and UI: Python core with typed contracts, strict report schemas and clean process-tree teardown (taskkill /F /T).
+
+Choke points, each a typed pause state backed by a manifest.json evidence pack and idempotent actions:
+
+1. Intake gate: hygiene stats; actions quarantine, remesh_crease, sdf_heal, proceed_auto.
+2. Route / feature check: recognised regions and class confidence; actions route_builder, override_freeform, split_regions, handoff_parametric.
+3. Sew / build fault: region_trim_diag, worst free edges, split_failed / no_kept_piece, .npz capture; actions drop_region, retry_with_tol, hybrid_export.
+4. Sign-off / deviation: validity, volume, rms / p95 heatmaps; actions accept_step, handoff_parametric, reject.
+
+### Stage 0 (2.0.8): DONE
+
+- Tagged 2.0.8 at 706784261a34d89ee3014d89fed0dd1bc552aff0 (main after PR #34, the 2.0.8 release prep).
+- GitHub release published with MeshSolid-2.0.8-windows.zip (612,467 bytes, SHA-256 461cb42db733f46158287d49bfc2cfc8ed1f0012b19bf6e91d82907db529c8c7).
+- Foundation: PR #28 (blade sub-step heartbeats, 300 s killable blade-trim cap), PR #29 (builder exception / b=None guard), PR #30 (local_trim retry / maker_volume early exit + region_trim_diag), PR #31 (pruned: line gated on files actually deleted / kept), PR #32 (impeller hardening), PR #33 (synthetic basic-parts matrix, da6f2d6).
+
+Stage 0 Windows verification (main @ da6f2d6, 24 Dec 2026):
+
+| Check | Result |
+|---|---|
+| orphan_check | 0 real meshsolid / occ_child survivors after taskkill /F /T |
+| stage3 | ok, rms=0.0609, p95=0.1172 |
+| x2b1941 | ok, rms=0.1056, p95=0.1520 |
+| pinion_a | rms=0.7444, p95=0.1412, rejected_by_gate (exit 3) |
+| bracket | early exit, 232.8 s, builder_failed (exit 4) |
+| cummins | 300 s blade-trim cap, 339.7 s, builder_failed (exit 4) |
+| bracket_cell_nf | PR B outcome: 327.8 s, builder_failed (exit 4); turning freeform off does not rescue cell_decomposition |
+| stage1 | 918.6 s, builder_failed (exit 4), hub_revolve BSpline knot-interval failure |
+
+### Stage 1 (2.0.9): NEXT / ACTIVE GATE (locked, not started)
+
+- PR B: bspline / pre-check gating (bracket_cell_nf failed, so the roadmap's failure branch applies).
+- manifest.json choke-point evidence bundle: status, end_reason, exit_code, region_trim_diag outliers, stats[sg]["grid_capture"] .npz paths, intake metrics, optional viewport / deviation render paths.
+- stage1 hub_revolve BSpline knot-interval guard.
+- l_bracket impeller_probe ZeroDivisionError ("Weights sum to zero, can't be normalized").
+- Also in the 24 Dec 2026 Stage 1 scope: compact triage summary (worst free_edges, split_failed, no_kept_piece, capture paths), pre-B-Rep hygiene gate (component count, open boundary edges, normal / winding consistency, self-intersection flags), crease-preserving denoising for brackets and blocks.
+
+### Stage 2 (2.1.0): typed toolkit, gears/pinions and bounded critique-retry (backlog)
+
+- Typed, idempotent toolkit actions (intake_check, remesh_crease, sdf_heal, build_candidate, quarantine_region, tune_tol, hybrid_export, verify_solid) returning structured JSON and artifact paths.
+- Gear / pinion gating: separate tooth-flank and fillet rms / p95 gates calibrated from PINION_A, post-boolean solid checks, parametric-handoff routing.
+- Bounded critique-retry: at most 1-2 targeted passes honouring the prev_free_edges early exit, isolating the dominant failing region before pausing at a choke point.
+- Impeller fidelity pass: benchmark --tol blade rms / deviation on real impellers and validate the _GridInterp2 fallback on captured .npz grids.
+
+### Stage 3 (2.1.x): supervisor loop, batch resilience and explicit boundaries (backlog)
+
+- LLM / CAD-UI supervisor loop: read manifest.json and renders, classify the failure, select one schema-validated toolkit action (or parametric_rebuild_required / quarantine), log action, rationale and before / after metrics.
+- Quarantine and pre-repair routing: auto-route severely damaged or non-manifold meshes to pre-remesh / SDF repair before MakerVolume.
+- Automated Windows teardown tests for CUMMINS_IMPELLER and forced cancellation.
+- Permanently out of the analytic B-Rep solver path: non-mechanical / architectural / freeform meshes, mating fits, un-scanned threads.
