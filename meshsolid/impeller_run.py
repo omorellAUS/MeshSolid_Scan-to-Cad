@@ -34,6 +34,18 @@ def impeller_build_stage(binfo):
             "fuse_profile": binfo.get("fuse_profile"), "fuse_bench": binfo.get("fuse_bench")}
 
 
+def _grid_diag_dir(out_step):
+    """Job folder for impeller grid captures: parent of the report path, else of the STEP path."""
+    try:
+        from .pipeline import CURRENT   # lazy import
+        rp = CURRENT.get("report_path")
+        if rp:
+            return str(Path(rp).parent)
+    except Exception:  # noqa: BLE001
+        pass
+    return str(Path(out_step).parent) if out_step else None
+
+
 def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, deviation_ply=None,
                  preview_png=None, input_path="", measurements=None, notes=None, N=None, probe_info=None):
     from . import impeller as I
@@ -42,7 +54,7 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
     from .balance import detect_on_build, scan_only, end_faces
     t0 = time.time()
     imp = rep["impeller"] = {"detected": True, "blades": N, "probe": probe_info}
-    spec = I.analyse(mesh, log=lambda *a: None)
+    spec = I.analyse(mesh, log=lambda *a: None, diag_dir=_grid_diag_dir(out_step))
     spec._pts = None
     imp["analysis"] = spec.info
     bore = (measurements or {}).get("bore_d") or I.scan_bore(spec, mesh)
@@ -67,7 +79,7 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
         import os
         fuse_bench = bool(getattr(pr, "fuse_bench", False) or os.environ.get("MESHSOLID_FUSE_BENCH") == "1")
         shape, binfo = I.build(spec, bore, log=_build_log, fuse_bench=fuse_bench,
-                               fuse_fast=bool(getattr(pr, "fuse_fast", False)))
+                               fuse_fast=bool(getattr(pr, "fuse_fast", False)), tol=tol)
     finally:
         imp["build_log"] = _blog[-200:]
     imp["build"] = binfo

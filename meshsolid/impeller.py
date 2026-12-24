@@ -11,6 +11,8 @@ import math
 import os
 from dataclasses import dataclass, field
 
+from pathlib import Path
+
 import numpy as np
 
 
@@ -514,6 +516,58 @@ def _faces(mesh, F):
     return dict(r=r, th=th, z=z, nr=nr, nt=nt, nz=nz, A=A)
 
 
+class _GridInterp2:
+    """RegularGridInterpolator on the cell grid with the RectBivariateSpline.ev(p, v, dx, dy) interface
+    (dx/dy 0 or 1), so _Ext2 can use it when every FITPACK side fit raised (2.0.8 P1).  Values are
+    piecewise bilinear; first derivatives are the bilinear interpolant of the grid's finite differences."""
+
+    def __init__(self, pc, vc, G):
+        from scipy.interpolate import RegularGridInterpolator
+        pc = np.asarray(pc, float); vc = np.asarray(vc, float); G = np.asarray(G, float)
+        self._f = RegularGridInterpolator((pc, vc), G, method="linear", bounds_error=False, fill_value=None)
+        gp, gv = np.gradient(G, pc, vc, edge_order=1)
+        self._fp = RegularGridInterpolator((pc, vc), gp, method="linear", bounds_error=False, fill_value=None)
+        self._fv = RegularGridInterpolator((pc, vc), gv, method="linear", bounds_error=False, fill_value=None)
+
+    def ev(self, p, v, dx=0, dy=0):
+        p, v = np.broadcast_arrays(np.asarray(p, float), np.asarray(v, float))
+        pts = np.stack([p.ravel(), v.ravel()], -1)
+        f = self._fp if dx else (self._fv if dy else self._f)
+        return np.asarray(f(pts), float).reshape(p.shape)
+
+    def __call__(self, p, v):
+        return self.ev(p, v)
+
+
+def _grid_capture_dir(diag_dir=None):
+    """Folder for diagnostic grid captures: diag_dir, else the job folder (parent of the report path)."""
+    if diag_dir:
+        return Path(diag_dir)
+    try:
+        from .pipeline import CURRENT   # lazy: pipeline imports this module
+        rp = CURRENT.get("report_path")
+        return Path(rp).parent if rp else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _save_grid_capture(folder, sg, pc, vc, G, cnt, errors, tag=""):
+    """Write impeller_grid_side_<sg>[_<tag>].npz; never raises.  Returns the path or None."""
+    try:
+        if folder is None:
+            return None
+        folder = Path(folder); folder.mkdir(parents=True, exist_ok=True)
+        name = f"impeller_grid_side_{int(sg)}{('_' + tag) if tag else ''}.npz"
+        out = folder / name; k = 2
+        while out.exists():
+            out = folder / name.replace(".npz", f"_{k}.npz"); k += 1
+        np.savez(out, pc=np.asarray(pc), vc=np.asarray(vc), G=np.asarray(G), cnt=np.asarray(cnt),
+                 sg=np.asarray(int(sg)), errors=np.asarray([str(e) for e in errors]))
+        return str(out)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 class _Ext2:
     """bivariate spline evaluated with a linear (first-order) extension outside [0,1]^2"""
 
@@ -564,7 +618,8 @@ class _CamberExt(_Ext2):
         return f + slp * dp + self.s.ev(pc, vc, dy=1) * dv
 
 
-def _fit_sides(p, v, dl, side, rr, inner, cells=(60, 28), box=(0.03, 0.97, 0.0, 0.92)):
+def _fit_sides(p, v, dl, side, rr, inner, cells=(60, 28), box=(0.03, 0.97, 0.0, 0.92),
+               diag_dir=None, capture_tag=""):
     """Each blade side as offset-from-camber(p, v): cell medians over the stacked sectors (robust to
     outliers and to the rounded edges, which are outside the box), holes filled by interpolation, then a
     lightly smoothed bicubic spline on the cell grid.  Outside the box the surface is continued linearly
@@ -605,10 +660,15 @@ def _fit_sides(p, v, dl, side, rr, inner, cells=(60, 28), box=(0.03, 0.97, 0.0, 
             d_ = float(np.nanmax(np.abs(sp_(pd_, vd_) - lin_))) * rm
             return d_ if np.isfinite(d_) else 1e9
 
-        spl = None; tried = []
+        spl = None; tried = []; errors = []
         for fac in (1.0, 4.0, 16.0, 64.0, 256.0):   # smoothing budget (0.01 mm)^2 per cell, relaxed if it oscillates
-            cand = RectBivariateSpline(pc, vc, G, kx=3, ky=3, s=fac * G.size * (0.01 / rm) ** 2)
-            dv_ = _dev(cand); tried.append((dv_, f"s x{fac:g}", cand))
+            try:
+                cand = RectBivariateSpline(pc, vc, G, kx=3, ky=3, s=fac * G.size * (0.01 / rm) ** 2)
+                dv_ = _dev(cand)
+            except Exception as ex:  # noqa: BLE001  FITPACK failure: try the next candidate
+                errors.append(f"s x{fac:g}: {type(ex).__name__}: {ex}")
+                continue
+            tried.append((dv_, f"s x{fac:g}", cand))
             if dv_ <= 0.15:
                 spl = cand
                 if fac > 1:
@@ -617,13 +677,26 @@ def _fit_sides(p, v, dl, side, rr, inner, cells=(60, 28), box=(0.03, 0.97, 0.0, 
         if spl is None:
             # fixed-knot least squares on the complete cell grid, knots every 2 cells; then whichever
             # candidate deviates least from the cell grid (cummins_140: s x1 dev 1.5 mm, lsq 2.5 mm)
-            tx = pc[2:-2:2]; ty = vc[2:-2:2]
-            PPf, VVf = np.meshgrid(pc, vc, indexing="ij")
-            lsq = LSQBivariateSpline(PPf.ravel(), VVf.ravel(), G.ravel(), tx, ty, kx=3, ky=3)
-            tried.append((_dev(lsq), "lsq", lsq))
-            best = min(tried, key=lambda t_: t_[0])
-            spl = best[2]
-            fallback[sg] = f"{best[1]} (dev {best[0]:.3g} mm; " + ", ".join(f"{n_} {d_:.3g}" for d_, n_, _ in tried) + ")"
+            try:
+                tx = pc[2:-2:2]; ty = vc[2:-2:2]
+                PPf, VVf = np.meshgrid(pc, vc, indexing="ij")
+                lsq = LSQBivariateSpline(PPf.ravel(), VVf.ravel(), G.ravel(), tx, ty, kx=3, ky=3)
+                tried.append((_dev(lsq), "lsq", lsq))
+            except Exception as ex:  # noqa: BLE001
+                errors.append(f"lsq: {type(ex).__name__}: {ex}")
+            if tried:
+                best = min(tried, key=lambda t_: t_[0])
+                spl = best[2]
+                fallback[sg] = f"{best[1]} (dev {best[0]:.3g} mm; " + ", ".join(f"{n_} {d_:.3g}" for d_, n_, _ in tried) + ")"
+                if errors:
+                    fallback[sg] += "; spline errors: " + "; ".join(errors)
+            else:
+                # every spline candidate raised: bilinear interpolation of the cell grid (never crashes)
+                spl = _GridInterp2(pc, vc, G)
+                fallback[sg] = "regular_grid_fallback (" + "; ".join(errors) + ")"
+        capture = None
+        if errors:
+            capture = _save_grid_capture(_grid_capture_dir(diag_dir), sg, pc, vc, G, cnt, errors, capture_tag)
         res = (dl[m] - spl.ev(np.clip(p[m], p0, p1), np.clip(v[m], v0, v1))) * rr[m]
         # below the hub the side is held constant (it is inside the hub); elsewhere continued linearly
         fits[sg] = _Ext2(spl, (pc[0], vc[0]), (pc[-1], vc[-1]), lin=(False, False, False, True))
@@ -631,10 +704,12 @@ def _fit_sides(p, v, dl, side, rr, inner, cells=(60, 28), box=(0.03, 0.97, 0.0, 
         stats[sg] = {"n": int(m.sum()), "rms_mm": round(float(np.sqrt(np.mean(res ** 2))), 4),
                      "p95_mm": round(float(np.percentile(np.abs(res), 95)), 4), "empty_cells": int((~good).sum()),
                      "grid_fit_fallback": fallback.get(sg)}
+        if capture:
+            stats[sg]["grid_capture"] = capture
     return fits, stats
 
 
-def analyse(mesh, n_axis_iter=6, log=print):
+def analyse(mesh, n_axis_iter=6, log=print, diag_dir=None):
     from scipy.interpolate import RectBivariateSpline, interp1d
     mesh, sub = _even_faces(mesh)
     C = np.asarray(mesh.triangles_center); Nn = np.asarray(mesh.face_normals); A = np.asarray(mesh.area_faces)
@@ -759,7 +834,7 @@ def analyse(mesh, n_axis_iter=6, log=print):
         nb = (np.abs(nt[kb]) > 0.5) | (np.abs(dl) * r[kb] < 4.0)
         kb, p, v, dl, side, thc = kb[nb], p[nb], v[nb], dl[nb], side[nb], thc[nb]
         inner = (p > 0.03) & (p < 0.97) & (v > 0.0) & (v < 0.92)
-        fits, fstats = _fit_sides(p, v, dl, side, r[kb], inner)
+        fits, fstats = _fit_sides(p, v, dl, side, r[kb], inner, diag_dir=diag_dir, capture_tag=f"pass{it}")
         log(f"[impeller] pass {it}: N={N} hub rms {hrms:.4f} shroud rms {srms:.4f} z_le {z_le:.3f} r_te {r_te:.3f} sides {fstats}")
         if it == n_axis_iter:
             break
@@ -821,10 +896,11 @@ def analyse(mesh, n_axis_iter=6, log=print):
             thc_ = camx(np.clip(p, -0.05, 1.05), np.clip(v, -0.15, 1.1))
             k_ = np.rint((th[kb] - thc_ - dl) * N / (2 * np.pi)).astype(int) % N
             isS = (k_ % 2) == par; rr_ = r[kb]
-            ff, fst = _fit_sides(p[~isS], v[~isS], dl[~isS], side[~isS], rr_[~isS], inner[~isS])
+            ff, fst = _fit_sides(p[~isS], v[~isS], dl[~isS], side[~isS], rr_[~isS], inner[~isS],
+                                 diag_dir=diag_dir, capture_tag="full")
             ps0 = min(0.5, fam["p_split"] + 0.02)
             sf, sst = _fit_sides(p[isS], v[isS], dl[isS], side[isS], rr_[isS], inner[isS] & (p[isS] > ps0),
-                                 box=(max(0.03, ps0), 0.97, 0.0, 0.92))
+                                 box=(max(0.03, ps0), 0.97, 0.0, 0.92), diag_dir=diag_dir, capture_tag="splitter")
             spec.sides = ff; spec.sides_splitter = sf
             info["side_fit_mixed"] = fstats
             info["side_fit"] = fst; info["side_fit_splitter"] = sst
@@ -1029,7 +1105,8 @@ def _tip_continuation(fn, P, V, vh=0.9, w=0.1, sigma=2.0):
     return out.ravel()
 
 
-def blade_slab(spec: Spec, pr=(-0.05, 1.05), vr=(-0.15, 1.10), n=(61, 31), le_rho=None, le_apply=True):
+def blade_slab(spec: Spec, pr=(-0.05, 1.05), vr=(-0.15, 1.10), n=(61, 31), le_rho=None, le_apply=True,
+               surf_tol=2e-3):
     """Closed solid between the two fitted side surfaces, extended past LE, TE, tip and into the hub
     (trimmed later).  The four closing faces are ruled between the side surfaces' boundary curves."""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_Sewing, BRepBuilderAPI_MakeSolid
@@ -1069,10 +1146,10 @@ def blade_slab(spec: Spec, pr=(-0.05, 1.05), vr=(-0.15, 1.10), n=(61, 31), le_rh
     grids = {}
     for sg, off in ((1, tp), (-1, tm)):
         grids[sg] = F.world(R, thc + off, Z).reshape(n[0], n[1], 3)
-    return _slab_from_grids(grids[1], grids[-1]), grids
+    return _slab_from_grids(grids[1], grids[-1], surf_tol), grids
 
 
-def _slab_from_grids(gA, gB):
+def _slab_from_grids(gA, gB, surf_tol=2e-3):
     """Closed solid between two (nu, nv, 3) point grids: two B-spline sheets and four ruled closing faces
     between their boundary iso-curves, sewn; oriented so that infinity is outside."""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_Sewing, BRepBuilderAPI_MakeSolid
@@ -1080,7 +1157,7 @@ def _slab_from_grids(gA, gB):
     from OCP.TopoDS import TopoDS
     from OCP.ShapeFix import ShapeFix_Solid
     grids = {1: gA, -1: gB}
-    surfs = {sg: _bspline_surface(grids[sg]) for sg in grids}
+    surfs = {sg: _bspline_surface(grids[sg], tol=surf_tol) for sg in grids}
     faces = [BRepBuilderAPI_MakeFace(surfs[sg], 1e-6).Face() for sg in (1, -1)]
     # closing faces: ruled between the two surfaces' own boundary iso-curves (exactly their face edges)
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
@@ -1136,7 +1213,7 @@ def _floor_eval(fl):
     return lambda p, f: sp.ev(np.clip(p, pc[0], pc[-1]), np.mod(f, 1.0))
 
 
-def floor_slab(spec, delta, depth=0.4, pr=(-0.03, 1.03), fr=(0.02, 0.98), n=(64, 60)):
+def floor_slab(spec, delta, depth=0.4, pr=(-0.03, 1.03), fr=(0.02, 0.98), n=(64, 60), surf_tol=2e-3):
     """One passage of the hub floor as a solid: top = fitted floor h(p, phi), bottom = delta + depth below
     the revolved hub (inside the lowered hub).  Trimmed later by the blade envelope.  The phi range stops
     short of the camber lines (inside the blade roots), so neighbouring slabs neither overlap nor touch."""
@@ -1151,7 +1228,7 @@ def floor_slab(spec, delta, depth=0.4, pr=(-0.03, 1.03), fr=(0.02, 0.98), n=(64,
     for vv in (top / L, -(delta + depth) / L):
         R, Z = mm.rz(p, vv)
         grids.append(F.world(R, th, Z).reshape(n[0], n[1], 3))
-    return _slab_from_grids(grids[0], grids[1])
+    return _slab_from_grids(grids[0], grids[1], surf_tol)
 
 
 def _round_plane_edges(shape, F, z0, rho, log=print, min_len=3.0, timeout=120):
@@ -1303,7 +1380,7 @@ def _blade_trim_common(a, b, log=print, step="blade_trim"):
     return out
 
 
-def _blade(spec, env, rb, le_round=True, log=print):
+def _blade(spec, env, rb, le_round=True, log=print, surf_tol=2e-3):
     """Blade solid = slab trimmed by the envelope, with the leading-edge round in the eye plane.
     The round may be put on the slab cut only by the eye plane: there the two LE edges run across the
     whole (extended) blade and end on the slab's closing faces outside the part, instead of ending in the
@@ -1314,7 +1391,7 @@ def _blade(spec, env, rb, le_round=True, log=print):
     from OCP.BRepCheck import BRepCheck_Analyzer
     F = spec.frame
     _substep(getattr(spec, "_step_prefix", "") + "blade_slab", log)
-    slab, _ = blade_slab(spec)
+    slab, _ = blade_slab(spec, surf_tol=surf_tol)
     sv = {"slab_valid": bool(BRepCheck_Analyzer(slab).IsValid())}
     le = getattr(spec, "le_round", None)
     _substep(getattr(spec, "_step_prefix", "") + "blade_trim", log)
@@ -1351,8 +1428,8 @@ def _blade(spec, env, rb, le_round=True, log=print):
             if over():
                 return None
             try:
-                v_sharp = U_volume(_blade_trim_common(blade_slab(spec, le_rho=f_ * rho, le_apply=False)[0], env, log, "le_round"))
-                slab_r, _ = blade_slab(spec, le_rho=f_ * rho)
+                v_sharp = U_volume(_blade_trim_common(blade_slab(spec, le_rho=f_ * rho, le_apply=False, surf_tol=surf_tol)[0], env, log, "le_round"))
+                slab_r, _ = blade_slab(spec, le_rho=f_ * rho, surf_tol=surf_tol)
                 b_ = _blade_trim_common(slab_r, env, log, "le_round")
                 ok = (not b_.IsNull()) and _BA(slab_r).IsValid() and _BA(b_).IsValid() and 0.95 * v_sharp < U_volume(b_) < v_sharp
             except Exception as ex_:  # noqa: BLE001
@@ -1537,9 +1614,11 @@ def _splitter_region(spec, p_split, vr=(-0.3, 1.3), n=60):
 
 
 def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=True, floor=True, floor_delta=0.4,
-          fuse_bench=False, fuse_fast=False):
+          fuse_bench=False, fuse_fast=False, tol=None):
     """Hub (revolved profile) + N blades (slab trimmed to the blade envelope, patterned), fused into one
-    solid.  Returns (shape, info)."""
+    solid.  Returns (shape, info).  tol: surface approximation tolerance (mm) of the blade / floor
+    B-spline sheets; None keeps the 2e-3 default."""
+    surf_tol = 2e-3 if tol is None else float(tol)
     import time
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Fuse
     from .fuse_profile import FuseProfile, bench_enabled, bench_fuse
@@ -1610,7 +1689,7 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
                                ("line", tuple(sh[0]), (r_in, spec.z_le)),
                                ("line", (r_in, spec.z_le), (r_in, 0.3))])
     _COMMON_LAST["method"] = None
-    blade, le_info = _blade(spec, env, rb, le_round, log)
+    blade, le_info = _blade(spec, env, rb, le_round, log, surf_tol=surf_tol)
     trim_method = _COMMON_LAST["method"]
     slab_valid = bool(le_info.pop("slab_valid", True))
     if blade is None or blade.IsNull() or U_volume(blade) < max(1.0, 1e-4 * U_volume(hub)):
@@ -1621,7 +1700,7 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
     fslab = None
     if use_floor:
         _substep("floor_slab", log)
-        fs = floor_slab(spec, floor_delta)
+        fs = floor_slab(spec, floor_delta, surf_tol=surf_tol)
         fslab = fuse_prof.call("common_floor_envelope", lambda: BRepAlgoAPI_Common(fs, env).Shape())
         log(f"[impeller] floor slab ({time.time() - t0:.1f}s) vol {U_volume(fslab):.1f}")
     ax = gp_Ax1(_P(F.a0), gp_Dir(*map(float, F.u)))
@@ -1658,7 +1737,7 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
             import copy as _copy
             sspec = _copy.copy(spec); sspec.sides = spec.sides_splitter; sspec._step_prefix = "splitter_"
             try:
-                sb_, _ = _blade(sspec, env, rb, False, log)
+                sb_, _ = _blade(sspec, env, rb, False, log, surf_tol=surf_tol)
                 if sb_ is not None and not sb_.IsNull() and U_volume(sb_) > 1.0:
                     _substep("splitter_cut", log)
                     sblade = _blade_trim_common(sb_, cut_, log, "splitter_cut"); s_sides = "own family side fit"
@@ -1710,7 +1789,7 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
             "front_face": {"z": zf, "r_outer": r_f}, "rim_hub_z": z_te, "bore_d": bore_d,
             "le_round": le_info, "splitter": split_info, "floor": ({"delta": floor_delta, "slab_volume": U.volume(fslab), "h_range": spec.floor.get("h_range")}
                                            if fslab is not None else None),
-            "seconds": round(time.time() - t0, 1),
+            "seconds": round(time.time() - t0, 1), "tol": surf_tol,
             "fuse_profile": fuse_prof.table()}
     try:
         from .solid_check import assess_shape
