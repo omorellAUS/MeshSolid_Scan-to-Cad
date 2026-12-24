@@ -811,6 +811,146 @@ def _face_samples(face, lin):
     return np.vstack(pts), np.tile(w, 4)
 
 
+
+def _perimeter(f):
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    p = GProp_GProps()
+    BRepGProp.LinearProperties_s(f, p)
+    return abs(float(p.Mass()))
+
+
+def _shape_metrics(pc):
+    """Area, perimeter, isoperimetric quotient and aspect proxy for one trimmed piece."""
+    try:
+        area = float(_area(pc))
+    except Exception:  # noqa: BLE001
+        area = 0.0
+    try:
+        peri = float(_perimeter(pc))
+    except Exception:  # noqa: BLE001
+        peri = 0.0
+    iso = (4.0 * np.pi * area / (peri * peri)) if peri > 1e-12 else 0.0
+    aspect = (peri * peri / area) if area > 1e-12 else None
+    # A circle scores 1. Long thin strips score well below 0.08. Diagnostic only: never changes keep/drop.
+    is_sliver = bool(iso < 0.08 or (aspect is not None and aspect > 160.0))
+    return {
+        "area": round(area, 3),
+        "perimeter": round(peri, 3),
+        "isoperimetric": round(float(iso), 4),
+        "aspect_ratio": None if aspect is None else round(float(aspect), 3),
+        "is_sliver": is_sliver,
+    }
+
+
+def _dropped_piece_metric(pc, area, frac, reason):
+    m = _shape_metrics(pc)
+    if area is not None:
+        m["area"] = round(float(area), 3)
+    m["area_frac"] = None if frac is None else round(float(frac), 3)
+    m["median_dist"] = None
+    m["drop_reason"] = reason
+    m["kept"] = False
+    return m
+
+
+def _piece_metric(pc, W, dist, on_region, near, frac, keep_frac):
+    m = _shape_metrics(pc)
+    wsum = float(W.sum()) if W is not None and len(W) else 0.0
+    m["area_frac"] = round(float(frac), 3)
+    m["median_dist"] = round(float(np.median(dist)), 4) if dist is not None and len(dist) else None
+    # Legacy pieces(area,frac,median_dist) used the sample-weight sum, not the OCC face area.
+    m["sample_area"] = round(float(W.sum()), 3) if W is not None and len(W) else 0.0
+    kept = frac >= keep_frac
+    m["kept"] = bool(kept)
+    if kept:
+        m["drop_reason"] = None
+        return m
+    frac_near = float(W[near].sum() / wsum) if wsum > 0 else 0.0
+    frac_label = float(W[on_region].sum() / wsum) if wsum > 0 else 0.0
+    if frac_near < keep_frac and frac_near <= frac_label:
+        reason = "distance_exceeded"
+    elif m["is_sliver"]:
+        reason = "sliver"
+    else:
+        reason = "below_keep_fraction"
+    m["drop_reason"] = reason
+    m["frac_within_distance"] = round(frac_near, 3)
+    m["frac_on_region"] = round(frac_label, 3)
+    return m
+
+
+def _legacy_piece_tuple(m):
+    area = m.get("sample_area", m.get("area"))
+    frac = m.get("area_frac")
+    md = m.get("median_dist")
+    return (0.0 if area is None else area, 0.0 if frac is None else frac, 0.0 if md is None else md)
+
+
+def _no_piece_diag_entry(r, n_t, diag_r, keep_frac):
+    """Backward-compatible no_piece_diag plus per-piece sliver and drop-reason metrics."""
+    pieces = [m for m in diag_r if isinstance(m, dict)]
+    legacy_src = []
+    for m in diag_r:
+        if isinstance(m, dict):
+            if m.get("area_frac") is None and m.get("drop_reason") in ("degenerate", "no_samples"):
+                continue
+            legacy_src.append(_legacy_piece_tuple(m) if isinstance(m, dict) else m)
+        else:
+            legacy_src.append(m)
+    legacy = sorted(legacy_src, key=lambda t: -float(t[1]))[:6]
+    ranked = sorted(pieces, key=lambda m: (-(m.get("area_frac") or -1.0), -(m.get("area") or 0.0)))
+    return {
+        "kind": r.primitive.kind,
+        "area": round(r.area, 2),
+        "n_tools": n_t,
+        "keep_frac": keep_frac,
+        "pieces(area,frac,median_dist)": legacy,
+        "pieces": ranked[:12],
+    }
+
+
+_BLEND_KINDS = ("torus", "cone", "pipe", "sphere")
+
+
+def _bspline_routing_diag(regions, nb, rid_index, tangent_contacts):
+    """Record large bspline saddles that sit on multi-blend junctions. Diagnostic routing only."""
+    total = float(sum(float(r.area) for r in regions)) or 1.0
+    out = []
+    for r in regions:
+        if r.primitive is None or r.primitive.kind not in ("bspline", "freeform"):
+            continue
+        neighbours = []
+        blend_n = 0
+        for j in sorted(nb.get(r.id, ())):
+            o = rid_index.get(j)
+            k = o.primitive.kind if o is not None and o.primitive is not None else None
+            neighbours.append({"region": int(j), "kind": k})
+            if k in _BLEND_KINDS:
+                blend_n += 1
+        area_frac = float(r.area) / total
+        large = area_frac >= 0.15
+        high_contact = int(tangent_contacts) >= 8
+        multi = blend_n >= 2
+        guarded = bool(large and (multi or high_contact))
+        if guarded:
+            reason = "large bspline saddle on a multi-blend / high tangent-contact junction; do not treat the bspline fit as a reliable cell or trim assumption"
+        else:
+            reason = "bspline region recorded; not a high-contact saddle"
+        out.append({
+            "region": int(r.id),
+            "kind": r.primitive.kind,
+            "area": round(float(r.area), 2),
+            "area_frac": round(area_frac, 4),
+            "neighbour_blends": int(blend_n),
+            "neighbours": neighbours,
+            "tangent_contacts": int(tangent_contacts),
+            "guarded": guarded,
+            "reason": reason,
+        })
+    return out
+
+
 REGION_TRIM_DIAG_MAX = 100
 
 
@@ -885,6 +1025,7 @@ class LocalBuildResult:
     unify_failed: bool = False
     tangent_contacts: int = 0
     no_piece_diag: dict = field(default_factory=dict)
+    bspline_routing: list = field(default_factory=list)
     kept_area: dict = field(default_factory=dict)
     free_edge_info: list = field(default_factory=list)
     holes_filled: int = 0
@@ -930,7 +1071,7 @@ class LocalBuildResult:
 
     def to_json(self):
         d = {k: v for k, v in self.__dict__.items() if k != "shape" and not k.startswith("debug_")}
-        for k in ("maker_volume_skipped", "early_exit_reason", "region_trim_diag"):
+        for k in ("maker_volume_skipped", "early_exit_reason", "region_trim_diag", "bspline_routing"):
             if not d.get(k):
                 d.pop(k, None)
         return d
@@ -1066,10 +1207,12 @@ def build_local(mesh, labels, regions, tol, sew_tol=None, keep_frac=0.5, fuzzy=1
             # them breaks sewing / MakerVolume
             if _area(pc) < max(1e-6, (0.05 * tol) ** 2):
                 res.pieces_degenerate += 1
+                diag_r.append(_dropped_piece_metric(pc, None, None, "degenerate"))
                 continue
             S, W = _face_samples(pc, lin)
             if S is None:
                 res.pieces_dropped += 1
+                diag_r.append(_dropped_piece_metric(pc, None, None, "no_samples"))
                 continue
             if len(S) > 3000:
                 sel = np.random.default_rng(0).choice(len(S), 3000, replace=False)
@@ -1077,7 +1220,8 @@ def build_local(mesh, labels, regions, tol, sew_tol=None, keep_frac=0.5, fuzzy=1
             dist, tri = pq.query(S)
             ok = (lab[tri] == r.id) & (dist < max(10 * tol, 0.2, getattr(r, "keep_dist", 0.0)))
             frac = float(W[ok].sum() / W.sum()) if W.sum() > 0 else 0.0
-            diag_r.append((round(float(W.sum()), 3), round(frac, 3), round(float(np.median(dist)), 4)))
+            dist_lim = max(10 * tol, 0.2, getattr(r, "keep_dist", 0.0))
+            diag_r.append(_piece_metric(pc, W, dist, lab[tri] == r.id, dist < dist_lim, frac, keep_frac))
             if only is not None:
                 dbg.append((r.id, pc, S, W, dist, lab[tri], frac))
             if frac >= keep_frac:
@@ -1093,9 +1237,11 @@ def build_local(mesh, labels, regions, tol, sew_tol=None, keep_frac=0.5, fuzzy=1
         res.pieces_kept += got
         if got == 0:
             res.regions_without_piece.append(r.id)
-            res.no_piece_diag[r.id] = {"kind": r.primitive.kind, "area": round(r.area, 2), "n_tools": n_t,
-                                       "pieces(area,frac,median_dist)": sorted(diag_r, key=lambda t: -t[1])[:6]}
+            res.no_piece_diag[r.id] = _no_piece_diag_entry(r, n_t, diag_r, keep_frac)
     res.area_ratio = {rid: round(res.kept_area.get(rid, 0.0) / max(rid_index[rid].area, 1e-9), 3) for rid in rid_index}
+    routing = _bspline_routing_diag(regions, nb, rid_index, res.tangent_contacts)
+    if routing:
+        res.bspline_routing = routing
     if only is not None:
         res.debug_pieces = dbg
         return res
