@@ -1096,6 +1096,17 @@ def _seg(a, b):
     return BRepBuilderAPI_MakeEdge(_P(a), _P(b)).Edge()
 
 
+def _hub_revolve_failure(prof, ex):
+    """BuilderFailed for any exception raised while revolving the hub profile (B-spline edges, wire, face
+    or revolve), with the failing step and the profile size in the reason."""
+    from .errors import BuilderFailed
+    curves = [e for e in prof if e[0] == "curve"]
+    n_pts = sum(len(np.asarray(e[1]).reshape(-1, 2)) for e in curves)
+    ctx = f"{len(prof)} profile edges, {len(curves)} curve edge(s), {n_pts} curve points"
+    return BuilderFailed("impeller", "hub_revolve",
+                         f"hub_revolve profile construction failed ({ctx}): {type(ex).__name__}: {ex}")
+
+
 def _revolve_profile(F, edges2d):
     """edges2d: list of ('line', (r,z), (r,z)) or ('curve', array (n,2) r,z) forming a closed loop in the
     meridional half plane theta = 0; revolved 360 deg about the frame axis."""
@@ -1726,11 +1737,11 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
     _substep("hub_revolve", log)
     try:
         hub = _revolve_profile(F, prof)
-    except BSplineProfileError as ex:
+    except Exception as ex:  # noqa: BLE001
         # 2.0.9 PR 1: stage1 failed here with Standard_ConstructionError "BSpline curve: Knots interval
-        # values too close"; report a named builder failure instead
-        from .errors import BuilderFailed
-        raise BuilderFailed("impeller", "hub_revolve", f"hub profile BSpline: {ex}") from ex
+        # values too close"; any failure in the hub profile (B-spline, wire, face, revolve) is reported
+        # as a named builder failure instead of escaping
+        raise _hub_revolve_failure(prof, ex) from ex
     log(f"[impeller] hub revolved ({time.time() - t0:.1f}s): front face z {zf:.3f} r {r_f:.3f}, rim z {z_te:.3f}")
     _substep("envelope", log)
     sh = _rz_poly(S, 0.0, 1.0)
@@ -1782,9 +1793,8 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
             fslab = None
             try:
                 hub = _revolve_profile(F, prof_plain)   # back to the plain revolved hub
-            except BSplineProfileError as ex:
-                from .errors import BuilderFailed
-                raise BuilderFailed("impeller", "hub_revolve", f"hub profile BSpline: {ex}") from ex
+            except Exception as ex:  # noqa: BLE001
+                raise _hub_revolve_failure(prof_plain, ex) from ex
             base = hub
     fam = getattr(spec, "families", None)
     split_info = None

@@ -139,3 +139,34 @@ def test_hub_revolve_bspline_failure_is_builder_failed(monkeypatch):
     assert ei.value.stage == "impeller"
     assert ei.value.builder == "hub_revolve"
     assert "Knots interval values too close" in ei.value.reason
+
+
+def test_hub_revolve_downstream_face_failure_is_builder_failed(monkeypatch):
+    """_bspline_curve succeeds, then the profile face step raises Standard_ConstructionError: build()
+    must report BuilderFailed(impeller, hub_revolve) with the step and profile size in the reason."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.Standard import Standard_ConstructionError
+
+    built = []
+    real_curve = I._bspline_curve
+
+    def spy_curve(P3, tol=1e-4):
+        c = real_curve(P3, tol)
+        built.append(c is not None)
+        return c
+
+    def boom(*a, **k):
+        raise Standard_ConstructionError("profile face: simulated downstream OCC failure")
+
+    monkeypatch.setattr(I, "_bspline_curve", spy_curve)
+    monkeypatch.setattr(BRepBuilderAPI_MakeFace, "__init__", boom)
+    with pytest.raises(BuilderFailed) as ei:
+        I.build(_synthetic_spec(), 0.0, log=lambda *a: None)
+    assert built and all(built), "expected _bspline_curve to succeed before the face step failed"
+    assert ei.value.stage == "impeller"
+    assert ei.value.builder == "hub_revolve"
+    reason = ei.value.reason
+    assert "hub_revolve profile construction failed" in reason, reason
+    assert "curve points" in reason, reason
+    assert "Standard_ConstructionError" in reason, reason
+    assert "simulated downstream OCC failure" in reason, reason
