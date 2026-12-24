@@ -23,6 +23,54 @@ from .segment import MeshGraph, SegParams, region_points, segment
 from .snap import snap
 
 
+
+def cell_precheck(regions, prims_unique, cell_fallback_max=30):
+    """2.0.9 PR 2: decide whether cell_decomposition should run.
+
+    Freeform / B-spline regions, and high-complexity multi-blend parts (including
+    freeform=False, where the saddle is not stored as bspline), are not sent into
+    the 240 s cell budget. Simple analytic parts still run cell_decomposition.
+    """
+    bspline_ids = []
+    blend_ids = []
+    for r in regions or []:
+        prim = getattr(r, "primitive", None)
+        k = getattr(prim, "kind", None) if prim is not None else None
+        if k in ("bspline", "freeform"):
+            bspline_ids.append(int(r.id))
+        if k in ("torus", "pipe", "cone"):
+            blend_ids.append(int(r.id))
+    n_unique = len(prims_unique or [])
+    n_regions = len(regions or [])
+    reasons = []
+    if bspline_ids:
+        reasons.append(
+            f"{len(bspline_ids)} bspline/freeform region(s) {bspline_ids}: "
+            "route via bspline/local trim, not cell_decomposition"
+        )
+    if n_unique > int(cell_fallback_max):
+        reasons.append(
+            f"{n_unique} unique surfaces > cell_fallback_max={int(cell_fallback_max)}: "
+            "cell_decomposition would risk the 240 s budget"
+        )
+    if n_regions >= 24 and len(blend_ids) >= 4 and not bspline_ids:
+        reasons.append(
+            f"high-complexity multi-blend part ({n_regions} regions, {len(blend_ids)} cone/torus/pipe blends) "
+            "without a bspline fit: skip cell_decomposition rather than burn the 240 s budget"
+        )
+    skip = bool(reasons)
+    return {
+        "skip": skip,
+        "decision": "skip_cell_decomposition" if skip else "run_cell_decomposition",
+        "n_regions": n_regions,
+        "n_unique_surfaces": n_unique,
+        "bspline_regions": bspline_ids,
+        "blend_regions": blend_ids,
+        "cell_fallback_max": int(cell_fallback_max),
+        "reasons": reasons,
+    }
+
+
 @dataclass
 class Params:
     tol: float | None = None     # region membership distance (mm); None = auto (4.5x estimated noise sigma)
@@ -1546,16 +1594,29 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             b = rb if rb is not None else _Failed(a.get("reason", "revolve failed"))
     if pr.builder == "cell" or (pr.builder == "auto" and not (b is not None and b.ok)
                                and len(prims_unique) <= pr.cell_fallback_max):
-        try:
-            b2 = build_solid(mesh, prims_unique, max_tools=pr.max_tools, seed=pr.seed)
-        except Exception as ex:  # noqa: BLE001  (record the failure honestly, keep the local result)
-            attempts.append({"method": "cell_decomposition", "ok": False, "reason": f"exception: {ex}"})
-            b2 = None
-        if b2 is not None:
-            b = b2
-            d = b.to_json()
-            d["method"] = "cell_decomposition"
-            attempts.append(d)
+        pre = cell_precheck(regions, prims_unique, pr.cell_fallback_max)
+        if pre["skip"]:
+            why = "; ".join(pre["reasons"])
+            attempts.append({
+                "method": "cell_decomposition",
+                "ok": False,
+                "skipped": True,
+                "reason": f"cell_decomposition skipped by pre-check: {why}",
+                "cell_precheck": pre,
+            })
+        else:
+            try:
+                b2 = build_solid(mesh, prims_unique, max_tools=pr.max_tools, seed=pr.seed)
+            except Exception as ex:  # noqa: BLE001  (record the failure honestly, keep the local result)
+                attempts.append({"method": "cell_decomposition", "ok": False, "reason": f"exception: {ex}",
+                                 "cell_precheck": pre})
+                b2 = None
+            if b2 is not None:
+                b = b2
+                d = b.to_json()
+                d["method"] = "cell_decomposition"
+                d["cell_precheck"] = pre
+                attempts.append(d)
     # 2.0.8 PR A: an explicit builder (cell, extrude, local, ...) that raised or produced no result left
     # b = None, and the deviation stage below crashed with AttributeError (exit 1). Report it as a normal
     # builder failure instead: keep the recorded attempts, use the last failed attempt's reason.
