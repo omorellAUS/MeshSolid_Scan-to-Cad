@@ -89,11 +89,45 @@ class Params:
         "build": 600.0,
         "deviation": 300.0,
         "preview": 60.0,
+        # impeller stages (2.0.8 P3): without these they fell back to the 300 s default.  3000 s leaves
+        # headroom above the 1,768 s x2b1941 impeller build so valid impellers are not cut short.
+        "impeller_probe": 120.0,
+        "impeller": 3000.0,
     })
     stage_heartbeat_s: float = 5.0   # child-process heartbeat interval; 0 disables. A thread cannot tick during OCC.
     decimate_for_recognition: int = 300_000  # above this, recognition uses a reduced copy; deviation keeps the full mesh
     consolidate: bool = True     # pre-build: merge same-surface regions, absorb explained slivers, drop degenerate slivers
     rim_slots: str = "auto"      # flat-floored end-face pockets open to the rim: auto = cut each confident slot on non-impellers (not on a recognised impeller: face_features classifies them) | on | off
+
+
+def _is_confident_impeller_probe(nb, pinfo) -> bool:
+    """True when I.probe() itself accepted the mesh as a bladed rotor: nb is not None and pinfo carries the
+    probe's own evidence, either
+      - four ring votes, all equal to nb, nb >= 5 blades, and tangential_area_frac > 0.15 (probe()'s ok test), or
+      - a splitter result (pinfo["splitter"]) with nb == 2 * n_full.
+    A probe dict without these fields (e.g. {"reason": ...}) is not confident."""
+    if nb is None or not isinstance(pinfo, dict):
+        return False
+    try:
+        nb = int(nb)
+        tang = float(pinfo.get("tangential_area_frac"))
+    except (TypeError, ValueError):
+        return False
+    if tang <= 0.15:
+        return False
+    votes = pinfo.get("votes")
+    sp = pinfo.get("splitter")
+    if isinstance(sp, dict):
+        try:
+            return nb >= 5 and nb == 2 * int(sp.get("n_full"))
+        except (TypeError, ValueError):
+            return False
+    if not isinstance(votes, (list, tuple)) or len(votes) != 4:
+        return False
+    try:
+        return nb >= 5 and all(int(v) == nb for v in votes)
+    except (TypeError, ValueError):
+        return False
 
 
 class _TurnedResult:
@@ -1058,6 +1092,26 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                             fell_through_to="none (Part type Impeller)" if pr.impeller == "on" else "gear / screw / prismatic")
                 if pr.impeller == "on":
                     return _impeller_required_failure(rep, report_path, t0, mesh, f"{type(ex).__name__}: {ex}")
+                if pr.impeller == "auto" and _is_confident_impeller_probe(nb, pinfo):
+                    # 2.0.8 P5: the probe confidently recognised an impeller and its builder raised; stop with
+                    # builder_failed (exit 4) instead of spending the general method on it
+                    rep["status"] = "failed"
+                    rep["end_reason"] = "builder_failed"
+                    detail = rep.get("failure_detail") if isinstance(rep.get("failure_detail"), dict) else {}
+                    rep["failure_detail"] = {"stage": detail.get("stage") or "impeller",
+                                             "builder": detail.get("builder") or "impeller",
+                                             "reason": detail.get("reason") or f"{type(ex).__name__}: {ex}"}
+                    rep["failure"] = (f"impeller recognised ({nb} blades) but the impeller builder failed: "
+                                      f"{type(ex).__name__}: {ex}. No STEP written.")
+                    rep.setdefault("recognisers", [])
+                    if rep["recognisers"] and rep["recognisers"][-1].get("name") == "impeller":
+                        rep["recognisers"][-1]["fell_through_to"] = "none (confident impeller probe)"
+                    rep["seconds"] = time.time() - t0
+                    print(f"FAILURE: {rep['failure']}", file=sys.stderr, flush=True)
+                    _stage(rep, "done")
+                    if report_path:
+                        _save_report(rep, report_path)
+                    return rep, None, mesh, [], np.zeros(len(mesh.faces), int)
                 rep.setdefault("warnings", []).append(
                     f"impeller recognition failed ({type(ex).__name__}: {ex}); continuing with the general method")
                 CURRENT.update(rep=rep, report_path=report_path, t0=t0)
