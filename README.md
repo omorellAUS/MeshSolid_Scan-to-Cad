@@ -7,6 +7,7 @@ Generic quad remeshers leave the scan as another mesh. The quads can still be no
 The current package version is **2.0.9**, recorded in `meshsolid/__init__.py`, `fusion_addin/MeshSolid/MeshSolid.manifest`, and `package.xml`. See `CHANGELOG.md`. This branch is not a published release. The published 2.0.7 zip was built on the 1.0.6 line and is withdrawn.
 
 Licence: personal, non-commercial use only. See `LICENSE`.
+Earlier commits in this repository were marked GPL-3.0-or-later.
 
 ## Current release (2.0.1)
 
