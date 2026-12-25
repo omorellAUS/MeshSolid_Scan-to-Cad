@@ -400,6 +400,18 @@ def _stamp_end_reason(rep):
 
 def _save_report(rep, report_path):
     _stamp_end_reason(rep)
+    try:
+        from .manifest import write_manifest
+        write_manifest(
+            rep,
+            report_path,
+            step_path=CURRENT.get("out_step"),
+            preview_path=CURRENT.get("preview_png"),
+            deviation_ply_path=CURRENT.get("deviation_ply"),
+            json_default=_js,
+        )
+    except Exception as _ex:  # noqa: BLE001
+        rep.setdefault("warnings", []).append(f"manifest generation skipped: {type(_ex).__name__}: {_ex}")
     if report_path:
         Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
 
@@ -575,6 +587,9 @@ def _run_guarded(input_path, out_step, report_path, pr, deviation_ply, preview_p
     budget = float(pr.time_budget_s or 0.0)
     effective = cap if budget <= 0 else min(budget, cap)
     CURRENT["run_cap_s"] = effective
+    CURRENT["out_step"] = out_step
+    CURRENT["preview_png"] = preview_png
+    CURRENT["deviation_ply"] = deviation_ply
     wd = watchdog.start(effective, report_path)
     from . import heartbeat
     try:
@@ -604,6 +619,9 @@ def _run_guarded(input_path, out_step, report_path, pr, deviation_ply, preview_p
         budget.set_deadline(None)
         heartbeat.stop(hb)
         CURRENT["deviation_mesh"] = None
+        CURRENT["out_step"] = None
+        CURRENT["preview_png"] = None
+        CURRENT["deviation_ply"] = None
         if wd is not None:
             wd.terminate()
             try:
@@ -1003,6 +1021,11 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     stamp_gate(rep, _gates)
 
     rep["stages"]["load_repair"] = asdict(mrep)
+    try:
+        from .manifest import inspect_mesh_hygiene
+        rep["stages"]["hygiene"] = inspect_mesh_hygiene(mesh, mrep)
+    except Exception as _ex:  # noqa: BLE001
+        rep["stages"]["hygiene"] = {"hygiene_status": "unknown", "error": f"{type(_ex).__name__}: {_ex}"}
     rep["mesh"] = {"vertices": len(mesh.vertices), "faces": len(mesh.faces),
                    "bounds": mesh.bounds.tolist(), "area": float(mesh.area),
                    "volume": float(mesh.volume) if mesh.is_watertight else None}
@@ -1977,8 +2000,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         rep["measurement_checks"] = chk
     rep["seconds"] = time.time() - t0
     _stage(rep, "done")
-    if report_path:
-        _save_report(rep, report_path)
+    _save_report(rep, report_path)
     return rep, (b.shape if b.ok else None), mesh, regions, labels
 
 
