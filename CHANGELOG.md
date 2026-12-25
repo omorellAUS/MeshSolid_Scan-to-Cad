@@ -7,6 +7,9 @@ Stage 2 hybrid export, crease-preserving denoising, toolkit actions, and gear/pi
 - PR #44 (`2646bfa`): opt-in crease-preserving denoising. `Params.crease_denoise` default remains `"off"`, so deviation stays pinned against the raw input mesh.
 - PR #45 (`cf6a6f5`): 8 typed idempotent toolkit actions (`intake_check`, `remesh_crease`, `sdf_heal`, `build_candidate`, `quarantine_region`, `tune_tol`, `hybrid_export`, `verify_solid`) and a bounded 1-2 pass critique-retry with the `prev_free_edges` early exit.
 - PR #46 (`960077d`): separate gear/pinion tooth-flank and root-fillet rms/p95 gates, explicit `handoff_parametric` signalling, and `_GridInterp2` `.npz` fallback validation.
+- PR #49 (`c4809d0`): Stage 3A clean CAD-to-STL bracket fixture lane (`3a-fixture-v1`) and additive `stage3a_taxonomy` failure-stage classification (`meshsolid/failure_taxonomy.py`).
+- PR #50 (`df42150`): Stage 3A deterministic datum-snapped bracket builder (`meshsolid/bracket_builder.py`) with cylinder outlier rejection, fixed feature order, and deferred fillet quarantine (`silent_drops == 0`).
+- PR #51 (`acb7be4`): Stage 3B impeller surface-fitting parameterization rebuild (`meshsolid/impeller_param_fit.py`) with decoupled hub/nose-cone, shared `(u, v)` passages, continuous second-derivative curvature regularization + root G1 tangency (zero post-fit smoothing), `_GridInterp2` integration, and raw-mesh zone-split `handoff_parametric` gates.
 
 Live Windows verification is **pending** (not yet run): `run_210_stage2_tests.bat` on `LIGHT_BRACKET`, `STAGE3`, `x2b1941`, and `PINION_A`, including the `.bat` wall-clock vs report `seconds` timing deltas, the raw-mesh deviation check, `hybrid_export` `silent_drops == 0` on `LIGHT_BRACKET`, and `gear_gate` / `handoff_parametric` telemetry on `PINION_A`.
 
@@ -17,6 +20,9 @@ Live Windows verification is **pending** (not yet run): `run_210_stage2_tests.ba
 - `meshsolid/toolkit.py`
 - `meshsolid/critique_retry.py`
 - `meshsolid/gear_gate.py`
+- `meshsolid/failure_taxonomy.py`
+- `meshsolid/bracket_builder.py`
+- `meshsolid/impeller_param_fit.py`
 
 # MeshSolid 2.0.9
 
