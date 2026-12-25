@@ -951,6 +951,128 @@ def _bspline_routing_diag(regions, nb, rid_index, tangent_contacts):
     return out
 
 
+
+NEAR_THRESHOLD_MIN_FRAC = 0.45
+
+
+def evaluate_near_threshold_fillet_candidates(
+    no_piece_diag,
+    *,
+    min_frac=NEAR_THRESHOLD_MIN_FRAC,
+    max_median_dist=None,
+    max_aspect=None,
+):
+    """Evaluate regions dropped solely for below_keep_fraction as diagnostic/hybrid candidates.
+
+    Strictly gated on:
+      - sliver_count == 0 (zero sliver or degenerate pieces on the region)
+      - drop_reasons == ["below_keep_fraction"] (never accepts distance_exceeded / sliver / degenerate)
+      - candidate piece not is_sliver, finite area_frac in [min_frac, keep_frac), finite median_dist
+        (and <= max_median_dist when supplied, aspect <= max_aspect when supplied)
+
+    Diagnostic/hybrid gate only: never lowers keep_frac globally and never claims to reduce free_edges
+    on its own (e.g. LIGHT_BRACKET local_trim_retry1 cleared regions_without_piece while free_edges
+    moved 109 -> 111).
+    """
+    import math
+
+    out = []
+    if not isinstance(no_piece_diag, dict):
+        return out
+    for rid_raw, diag in sorted(no_piece_diag.items(), key=lambda kv: int(kv[0])):
+        if not isinstance(diag, dict):
+            continue
+        rid = int(rid_raw)
+        keep_frac = float(diag.get("keep_frac") if diag.get("keep_frac") is not None else 0.5)
+        pieces = [p for p in (diag.get("pieces") or []) if isinstance(p, dict)]
+        sliver_count = sum(
+            1 for p in pieces
+            if bool(p.get("is_sliver")) or p.get("drop_reason") in ("sliver", "degenerate")
+        )
+        drop_reasons = sorted({str(p.get("drop_reason")) for p in pieces if p.get("drop_reason") is not None})
+        rejection_reasons = []
+        if not pieces:
+            rejection_reasons.append("no_pieces")
+        if sliver_count > 0:
+            rejection_reasons.append(f"sliver_count={sliver_count}")
+        if drop_reasons != ["below_keep_fraction"]:
+            rejection_reasons.append(f"drop_reasons={drop_reasons}")
+
+        best_piece = None
+        for p in pieces:
+            if bool(p.get("is_sliver")) or p.get("drop_reason") != "below_keep_fraction":
+                continue
+            af = p.get("area_frac")
+            md = p.get("median_dist")
+            if af is None or md is None:
+                continue
+            af_f, md_f = float(af), float(md)
+            if not (math.isfinite(af_f) and math.isfinite(md_f)):
+                continue
+            if af_f < float(min_frac) or af_f >= keep_frac:
+                continue
+            if max_median_dist is not None and md_f > float(max_median_dist):
+                continue
+            asp = p.get("aspect")
+            if max_aspect is not None and asp is not None and float(asp) > float(max_aspect):
+                continue
+            if best_piece is None or af_f > float(best_piece["area_frac"]):
+                best_piece = p
+
+        if best_piece is None:
+            rejection_reasons.append("no_piece_in_near_threshold_window")
+
+        eligible = bool(not rejection_reasons and best_piece is not None)
+        best_af = (
+            round(float(best_piece["area_frac"]), 3)
+            if best_piece is not None
+            else max((float(p["area_frac"]) for p in pieces if p.get("area_frac") is not None), default=None)
+        )
+        best_md = (
+            round(float(best_piece["median_dist"]), 4)
+            if best_piece is not None
+            else None
+        )
+        out.append({
+            "region": rid,
+            "kind": diag.get("kind"),
+            "eligible": eligible,
+            "gate_mode": "diagnostic_hybrid_only",
+            "keep_frac": keep_frac,
+            "min_frac": float(min_frac),
+            "best_area_frac": best_af,
+            "best_median_dist": best_md,
+            "sliver_count": int(sliver_count),
+            "drop_reasons": drop_reasons,
+            "rejection_reasons": rejection_reasons,
+        })
+    return out
+
+
+def check_free_edge_regression(prev_free_edges, current_free_edges):
+    """No-regression guardrail for retry rounds: stop when free_edges does not strictly improve."""
+    prev = None if prev_free_edges is None else int(prev_free_edges)
+    cur = None if current_free_edges is None else int(current_free_edges)
+    if prev is not None and prev >= 0 and cur is not None and cur >= 0:
+        delta = cur - prev
+        regressed = cur >= prev
+        reason = f"free_edges did not improve ({prev} -> {cur})" if regressed else None
+        return {
+            "regressed_or_stalled": bool(regressed),
+            "prev_free_edges": prev,
+            "current_free_edges": cur,
+            "delta": int(delta),
+            "early_exit_reason": reason,
+        }
+    return {
+        "regressed_or_stalled": False,
+        "prev_free_edges": prev,
+        "current_free_edges": cur,
+        "delta": None,
+        "early_exit_reason": None,
+    }
+
+
 REGION_TRIM_DIAG_MAX = 100
 
 
@@ -1026,6 +1148,7 @@ class LocalBuildResult:
     tangent_contacts: int = 0
     no_piece_diag: dict = field(default_factory=dict)
     bspline_routing: list = field(default_factory=list)
+    near_threshold_candidates: list = field(default_factory=list)
     kept_area: dict = field(default_factory=dict)
     free_edge_info: list = field(default_factory=list)
     holes_filled: int = 0
@@ -1071,7 +1194,7 @@ class LocalBuildResult:
 
     def to_json(self):
         d = {k: v for k, v in self.__dict__.items() if k != "shape" and not k.startswith("debug_")}
-        for k in ("maker_volume_skipped", "early_exit_reason", "region_trim_diag", "bspline_routing"):
+        for k in ("maker_volume_skipped", "early_exit_reason", "region_trim_diag", "bspline_routing", "near_threshold_candidates"):
             if not d.get(k):
                 d.pop(k, None)
         return d
@@ -1242,6 +1365,10 @@ def build_local(mesh, labels, regions, tol, sew_tol=None, keep_frac=0.5, fuzzy=1
     routing = _bspline_routing_diag(regions, nb, rid_index, res.tangent_contacts)
     if routing:
         res.bspline_routing = routing
+    if res.no_piece_diag:
+        res.near_threshold_candidates = evaluate_near_threshold_fillet_candidates(
+            res.no_piece_diag, max_median_dist=float(tol)
+        )
     if only is not None:
         res.debug_pieces = dbg
         return res
@@ -1261,8 +1388,9 @@ def build_local(mesh, labels, regions, tol, sew_tol=None, keep_frac=0.5, fuzzy=1
             pre_sew.Add(f)
         pre_sew.Perform()
         pre_free = int(pre_sew.NbFreeEdges())
-        if pre_free > 0 and pre_free >= prev_free_edges:
-            res.maker_volume_skipped = f"free_edges did not improve ({prev_free_edges} -> {pre_free})"
+        guard = check_free_edge_regression(prev_free_edges, pre_free)
+        if pre_free > 0 and guard["regressed_or_stalled"]:
+            res.maker_volume_skipped = guard["early_exit_reason"]
             res.early_exit_reason = res.maker_volume_skipped
     if assembly in ("auto", "volume") and not res.regions_without_piece and not res.maker_volume_skipped:
         # General-Fuse assembly (BOPAlgo_MakerVolume): the trimmed pieces are intersected
