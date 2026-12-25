@@ -545,14 +545,43 @@ class _GridInterp2:
     def __init__(self, pc, vc, G):
         from scipy.interpolate import RegularGridInterpolator
         pc = np.asarray(pc, float); vc = np.asarray(vc, float); G = np.asarray(G, float)
+        if pc.ndim != 1 or vc.ndim != 1 or G.ndim != 2:
+            raise ValueError(f"_GridInterp2 requires 1D pc/vc and 2D G; got {pc.shape}, {vc.shape}, {G.shape}")
+        if len(pc) < 2 or len(vc) < 2:
+            raise ValueError(f"_GridInterp2 requires at least 2x2 grid; got ({len(pc)}, {len(vc)})")
+        if G.shape != (len(pc), len(vc)):
+            raise ValueError(f"_GridInterp2 shape mismatch: G{G.shape} != ({len(pc)}, {len(vc)})")
+        if not (np.all(np.isfinite(pc)) and np.all(np.isfinite(vc))):
+            raise ValueError("_GridInterp2 grid axes pc/vc must be finite")
+        if not (np.all(np.diff(pc) > 0) and np.all(np.diff(vc) > 0)):
+            raise ValueError("_GridInterp2 grid axes pc/vc must be strictly increasing")
+        finite = np.isfinite(G)
+        if not np.any(finite):
+            raise ValueError("_GridInterp2 grid G contains no finite values")
+        self.nonfinite_filled = int((~finite).sum())
+        if self.nonfinite_filled > 0:
+            G = G.copy()
+            from scipy.ndimage import distance_transform_edt
+            _, idx = distance_transform_edt(~finite, return_indices=True)
+            G[~finite] = G[idx[0][~finite], idx[1][~finite]]
+        self._p_bounds = (float(pc[0]), float(pc[-1]))
+        self._v_bounds = (float(vc[0]), float(vc[-1]))
         self._f = RegularGridInterpolator((pc, vc), G, method="linear", bounds_error=False, fill_value=None)
         gp, gv = np.gradient(G, pc, vc, edge_order=1)
         self._fp = RegularGridInterpolator((pc, vc), gp, method="linear", bounds_error=False, fill_value=None)
         self._fv = RegularGridInterpolator((pc, vc), gv, method="linear", bounds_error=False, fill_value=None)
 
+    @classmethod
+    def from_npz(cls, path):
+        """Reconstruct a _GridInterp2 directly from a saved .npz grid capture."""
+        cap = _load_grid_capture(path)
+        return cls(cap["pc"], cap["vc"], cap["G"])
+
     def ev(self, p, v, dx=0, dy=0):
         p, v = np.broadcast_arrays(np.asarray(p, float), np.asarray(v, float))
-        pts = np.stack([p.ravel(), v.ravel()], -1)
+        pc_q = np.clip(p, self._p_bounds[0], self._p_bounds[1])
+        vc_q = np.clip(v, self._v_bounds[0], self._v_bounds[1])
+        pts = np.stack([pc_q.ravel(), vc_q.ravel()], -1)
         f = self._fp if dx else (self._fv if dy else self._f)
         return np.asarray(f(pts), float).reshape(p.shape)
 
@@ -587,6 +616,22 @@ def _save_grid_capture(folder, sg, pc, vc, G, cnt, errors, tag=""):
         return str(out)
     except Exception:  # noqa: BLE001
         return None
+
+
+def _load_grid_capture(path):
+    """Load an impeller diagnostic grid capture .npz and validate required arrays."""
+    with np.load(Path(path), allow_pickle=False) as z:
+        missing = [k for k in ("pc", "vc", "G") if k not in z]
+        if missing:
+            raise ValueError(f"grid capture {path} missing required keys: {missing}")
+        return {
+            "pc": np.asarray(z["pc"], dtype=float),
+            "vc": np.asarray(z["vc"], dtype=float),
+            "G": np.asarray(z["G"], dtype=float),
+            "cnt": np.asarray(z["cnt"]) if "cnt" in z else None,
+            "sg": int(np.asarray(z["sg"]).item()) if "sg" in z else None,
+            "errors": [str(e) for e in np.asarray(z["errors"]).ravel()] if "errors" in z else [],
+        }
 
 
 class _Ext2:

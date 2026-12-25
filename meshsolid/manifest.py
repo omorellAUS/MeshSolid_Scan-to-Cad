@@ -705,9 +705,13 @@ def build_manifest(
 
     # ---- Choke Point 4: Sign-off / deviation ----
     dev_metrics = _extract_deviation_metrics(rep)
+    from .gear_gate import summarize_gear_gate_from_report
+    gear_gate = summarize_gear_gate_from_report(rep)
+    gear_gate_failed = bool(gear_gate is not None and not gear_gate.get("passed", False))
     signoff_triggered = bool(
         end_reason in ("rejected_by_gate", "gate_rejected")
         or dev_metrics["accepted"] is False
+        or gear_gate_failed
     )
     signoff_severity = "high" if signoff_triggered else "none"
     signoff_action = (
@@ -720,6 +724,8 @@ def build_manifest(
         "end_reason": end_reason,
         "recommended_action": signoff_action,
     }
+    if gear_gate is not None:
+        sign_off_deviation["gear_gate"] = gear_gate
 
     # ---- Deterministic impact ranking ----
     zero_key = {
@@ -799,8 +805,13 @@ def build_manifest(
             "impact_key": dict(zero_key),
             "affected_regions": [],
             "summary": (
-                f"rejected_by_gate (rms={dev_metrics['rms']}, p95={dev_metrics['p95']}, "
-                f"class={dev_metrics['gate_class']})"
+                (
+                    f"gear_gate failed -> handoff_parametric (rms={dev_metrics['rms']}, "
+                    f"p95={dev_metrics['p95']}, class={dev_metrics['gate_class']})"
+                    if gear_gate_failed
+                    else f"rejected_by_gate (rms={dev_metrics['rms']}, p95={dev_metrics['p95']}, "
+                         f"class={dev_metrics['gate_class']})"
+                )
                 if signoff_triggered else f"sign-off status={status} ({end_reason})"
             ),
             "recommended_action": signoff_action,
