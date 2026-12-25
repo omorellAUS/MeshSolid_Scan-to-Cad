@@ -10,6 +10,9 @@ Stage 2 hybrid export, crease-preserving denoising, toolkit actions, and gear/pi
 - PR #49 (`c4809d0`): Stage 3A clean CAD-to-STL bracket fixture lane (`3a-fixture-v1`) and additive `stage3a_taxonomy` failure-stage classification (`meshsolid/failure_taxonomy.py`).
 - PR #50 (`df42150`): Stage 3A deterministic datum-snapped bracket builder (`meshsolid/bracket_builder.py`) with cylinder outlier rejection, fixed feature order, and deferred fillet quarantine (`silent_drops == 0`).
 - PR #51 (`acb7be4`): Stage 3B impeller surface-fitting parameterization rebuild (`meshsolid/impeller_param_fit.py`) with decoupled hub/nose-cone, shared `(u, v)` passages, continuous second-derivative curvature regularization + root G1 tangency (zero post-fit smoothing), `_GridInterp2` integration, and raw-mesh zone-split `handoff_parametric` gates.
+- PR #53 (`0cc4c24`): Stage 3C parametric OCC spur/helical gear solid builder (`meshsolid/gear_solid_builder.py`) with root-fillet transitions, bore/keyway cutouts, `from_parametric_handoff`, and `hybrid_export` quarantine fallback (`silent_drops == 0`).
+- PR #54 (`85dd31f`): Stage 3D deterministic boolean feature stitcher (`meshsolid/boolean_feature_stitcher.py`) with canonical feature priority order, bounded fuzzy ladder (`0.0 -> 1e-4 -> 1e-3`), localized quarantine rollback, and `parametric_handoff` preservation.
+- PR #55 (`eb705a1`): Stage 3E swept multi-passage impeller blade solid builder (`meshsolid/impeller_blade_sweep.py`) fusing ruled-cap `_slab_from_grids` blades onto revolved hub/shroud solids via `boolean_feature_stitcher` with localized `hybrid_export` quarantine rollback.
 
 Live Windows verification is **pending** (not yet run): `run_210_stage2_tests.bat` on `LIGHT_BRACKET`, `STAGE3`, `x2b1941`, and `PINION_A`, including the `.bat` wall-clock vs report `seconds` timing deltas, the raw-mesh deviation check, `hybrid_export` `silent_drops == 0` on `LIGHT_BRACKET`, and `gear_gate` / `handoff_parametric` telemetry on `PINION_A`.
 
@@ -23,6 +26,9 @@ Live Windows verification is **pending** (not yet run): `run_210_stage2_tests.ba
 - `meshsolid/failure_taxonomy.py`
 - `meshsolid/bracket_builder.py`
 - `meshsolid/impeller_param_fit.py`
+- `meshsolid/gear_solid_builder.py`
+- `meshsolid/boolean_feature_stitcher.py`
+- `meshsolid/impeller_blade_sweep.py`
 
 # MeshSolid 2.0.9
 

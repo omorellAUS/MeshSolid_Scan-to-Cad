@@ -1,6 +1,6 @@
 # MeshSolid Roadmap
 
-**Repository Baseline:** `main` @ `acb7be4` (`acb7be4435cab00ebb1d50a87fbddf0c9756844a`)
+**Repository Baseline:** `main` @ `eb705a1` (`eb705a130c447234f89a04b5a1e933335b5513ed`)
 **Pinned Stable Release:** `2.0.9` @ `efc2176` (proprietary-licensed baseline)
 **License:** Oliver Ross Morell — Personal, Non-Commercial (proprietary)
 
@@ -71,6 +71,11 @@ Before tagging `2.1.0` or cutting Stage 3 feature PRs, execute the packaged Wind
 - [x] **3B.4 — Zone-Split Verification & Parametric Handoff (PR #51, `acb7be4`)**
   - Keep `_GridInterp2` finite-fill/clamping active on gridded capture inputs.
   - Evaluate rebuilt blades against the **raw input mesh** using separate zone limits (blade flank vs. leading-edge/root fillet); route unrecoverable zones straight to `handoff_parametric` rather than adding smoothing passes.
+
+### Stage 3C–3E — Solid Builders & Boolean Stitcher (Merged into `main`)
+- [x] **3C — Parametric Gear Solid Builder (PR #53, `0cc4c24`):** Added `meshsolid/gear_solid_builder.py` for closed involute spur/helical `TopAbs_SOLID` bodies with root-fillet transitions, bore/keyway cuts, `from_parametric_handoff`, and `hybrid_export` quarantine fallback (`silent_drops == 0`).
+- [x] **3D — Deterministic Boolean Feature Stitcher (PR #54, `85dd31f`):** Added `meshsolid/boolean_feature_stitcher.py` enforcing canonical feature order (`base -> pads/bosses/ribs -> bores/keyways -> chamfers/fillets`), bounded fuzzy retry (`0.0 -> 1e-4 -> 1e-3`), localized quarantine rollback, and `parametric_handoff` preservation.
+- [x] **3E — Swept Multi-Passage Impeller Blade Solid Builder (PR #55, `eb705a1`):** Added `meshsolid/impeller_blade_sweep.py` fusing ruled-cap `_slab_from_grids` multi-passage blades onto revolved hub/shroud solids via `boolean_feature_stitcher` with localized `hybrid_export` quarantine rollback (`silent_drops == 0`).
 
 ---
 
