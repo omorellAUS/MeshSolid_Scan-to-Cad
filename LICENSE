@@ -1,0 +1,20 @@
+Copyright (c) 2026 Oliver Ross Morell. All rights reserved.
+
+MeshSolid, including the meshsolid engine, the Fusion 360 add-in,
+the FreeCAD add-in, and the scripts and documentation in this
+repository, is the property of Oliver Ross Morell.
+
+You may use this software for your own personal, non-commercial use.
+
+You may not:
+- use it for commercial purposes, paid work, or internal use by a business
+- copy, publish, or redistribute it, in source or binary form
+- sublicense, sell, rent, or offer it as a service
+- remove this notice
+
+No commercial licence is granted. A commercial licence, if one is
+offered, will be a separate written licence from Oliver Ross Morell.
+
+This software is provided "as is", without warranty of any kind.
+Open CASCADE and the other third-party libraries are not covered
+by this licence and remain under their own terms.
