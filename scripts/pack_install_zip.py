@@ -18,6 +18,7 @@ INCLUDE_FILES = [
     "requirements-gpu.txt",
     "package.xml",
     "CHANGELOG.md",
+    "LICENSE",
 ]
 INCLUDE_TREES = [
     "fusion_addin",
