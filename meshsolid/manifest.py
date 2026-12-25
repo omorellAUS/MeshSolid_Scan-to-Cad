@@ -521,6 +521,29 @@ def build_manifest(
         if isinstance(rep.get("input_class"), dict) else None,
         "recommended_action": intake_action,
     }
+    # 2.1.0 PR 2: additive crease-denoise summary (only when the run recorded the stage).
+    _cd = stages.get("crease_denoise")
+    if isinstance(_cd, dict):
+        intake_gate["crease_denoise"] = {
+            k: _cd.get(k)
+            for k in (
+                "mode",
+                "applied",
+                "reason",
+                "gate_reason",
+                "crease_angle_deg",
+                "iterations",
+                "locked_crease_edges",
+                "locked_vertices",
+                "total_vertices",
+                "rms_displacement_mm",
+                "max_displacement_mm",
+                "locked_vertex_max_drift_mm",
+                "normal_rms_before_deg",
+                "normal_rms_after_deg",
+            )
+            if k in _cd
+        }
 
     # ---- Choke Point 2: Route / feature check ----
     cell_precheck = build.get("cell_precheck")
