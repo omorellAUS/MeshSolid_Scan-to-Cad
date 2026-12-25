@@ -841,6 +841,8 @@ def build_manifest(
         "lines": lines[:4],
     }
 
+    hybrid_section = _build_hybrid_export_section(rep, build, attempts, bspline_routing)
+    hybrid_art = hybrid_section.get("artifacts") or {}
     return {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "version": rep.get("version"),
@@ -855,6 +857,8 @@ def build_manifest(
             "preview": str(preview_path) if preview_path else None,
             "deviation_ply": str(deviation_ply_path) if deviation_ply_path else None,
             "grid_captures": grid_captures,
+            "hybrid_solids_step": hybrid_art.get("hybrid_solids_step"),
+            "quarantined_shells_step": hybrid_art.get("quarantined_shells_step"),
         },
         "triage_summary": triage_summary,
         "ranked_choke_points": ranked_choke_points,
@@ -865,6 +869,93 @@ def build_manifest(
             "sign_off_deviation": sign_off_deviation,
         },
         "region_evidence": region_evidence,
+        "hybrid_export": hybrid_section,
+    }
+
+
+def _build_hybrid_export_section(
+    rep: dict[str, Any],
+    build: dict[str, Any],
+    attempts: list[dict[str, Any]],
+    bspline_routing: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Normalize hybrid_export quarantine accounting for manifest.json (2.1.0 PR 1)."""
+    ntc = build.get("near_threshold_candidates")
+    if ntc is None:
+        for a in attempts:
+            if isinstance(a.get("near_threshold_candidates"), list):
+                ntc = a["near_threshold_candidates"]
+                break
+    ntc_list = list(ntc or [])
+
+    raw = rep.get("hybrid_export")
+    if isinstance(raw, dict):
+        artifacts = raw.get("artifacts") if isinstance(raw.get("artifacts"), dict) else {}
+        exported_solids = list(raw.get("exported_solids") or [])
+        quarantined_shells = list(raw.get("quarantined_shells") or [])
+        quarantined_regions = list(raw.get("quarantined_regions") or [])
+        exported_faces = _as_int(raw.get("exported_faces"))
+        quarantined_faces = _as_int(raw.get("quarantined_faces"))
+        input_faces = _as_int(raw.get("input_faces"), exported_faces + quarantined_faces)
+        silent_drops = _as_int(raw.get("silent_drops"), input_faces - (exported_faces + quarantined_faces))
+        return {
+            "status": str(raw.get("status") or "empty"),
+            "exported_solids_count": _as_int(raw.get("exported_solids_count"), len(exported_solids)),
+            "quarantined_shells_count": _as_int(raw.get("quarantined_shells_count"), len(quarantined_shells)),
+            "input_faces": input_faces,
+            "exported_faces": exported_faces,
+            "quarantined_faces": quarantined_faces,
+            "silent_drops": silent_drops,
+            "exported_solids": exported_solids,
+            "quarantined_shells": quarantined_shells,
+            "quarantined_regions": quarantined_regions,
+            "near_threshold_candidates": list(raw.get("near_threshold_candidates") or ntc_list),
+            "artifacts": {
+                "hybrid_solids_step": artifacts.get("hybrid_solids_step"),
+                "quarantined_shells_step": artifacts.get("quarantined_shells_step"),
+            },
+        }
+
+    # Build a metadata-only quarantine record when hybrid_export was not invoked on an OCC shape
+    quarantined_regions: list[dict[str, Any]] = []
+    for e in bspline_routing:
+        if isinstance(e, dict) and e.get("guarded"):
+            quarantined_regions.append({
+                "region": int(e["region"]),
+                "kind": e.get("kind") or "bspline",
+                "reason": "guarded_bspline_saddle",
+                "area": e.get("area"),
+                "area_frac": e.get("area_frac"),
+                "neighbour_blends": _as_int(e.get("neighbour_blends")),
+                "tangent_contacts": _as_int(e.get("tangent_contacts")),
+            })
+    for c in ntc_list:
+        if isinstance(c, dict) and c.get("eligible"):
+            quarantined_regions.append({
+                "region": int(c["region"]),
+                "kind": c.get("kind"),
+                "reason": "near_threshold_fillet_drop",
+                "gate_mode": c.get("gate_mode") or "diagnostic_hybrid_only",
+                "best_area_frac": c.get("best_area_frac"),
+                "sliver_count": _as_int(c.get("sliver_count")),
+            })
+    quarantined_regions.sort(key=lambda r: (int(r["region"]), str(r["reason"])))
+    return {
+        "status": "quarantined_only" if quarantined_regions else "not_run",
+        "exported_solids_count": 0,
+        "quarantined_shells_count": 0,
+        "input_faces": 0,
+        "exported_faces": 0,
+        "quarantined_faces": 0,
+        "silent_drops": 0,
+        "exported_solids": [],
+        "quarantined_shells": [],
+        "quarantined_regions": quarantined_regions,
+        "near_threshold_candidates": ntc_list,
+        "artifacts": {
+            "hybrid_solids_step": None,
+            "quarantined_shells_step": None,
+        },
     }
 
 

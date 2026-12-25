@@ -1968,6 +1968,23 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             if (builder_no_result or isinstance(b, _Failed)) and not isinstance(rep.get("failure_detail"), dict):
                 rep["failure_detail"] = {"stage": "build", "builder": str(pr.builder),
                                          "reason": str(getattr(b, "reason", "") or why)}
+            dbg_shape = getattr(b, "debug_shape", None) if b is not None else None
+            if dbg_shape is not None:
+                try:
+                    from .hybrid_export import hybrid_export
+                    out_stem = Path(out_step).with_suffix("") if out_step else None
+                    rep["hybrid_export"] = hybrid_export(
+                        dbg_shape,
+                        out_stem=out_stem,
+                        bspline_routing=getattr(b, "bspline_routing", None),
+                        near_threshold_candidates=getattr(b, "near_threshold_candidates", None),
+                        region_trim_diag=getattr(b, "region_trim_diag", None),
+                        free_edges_near_regions=getattr(b, "free_edges_near_regions", None),
+                    )
+                except Exception as _hx:  # noqa: BLE001
+                    rep.setdefault("warnings", []).append(
+                        f"hybrid_export skipped: {type(_hx).__name__}: {_hx}"
+                    )
 
     _stage(rep, "preview")
     if preview_png:
