@@ -614,15 +614,16 @@ is not agent time, so the 3 h timebox holds.
 - 2026-12-15: two replans signed off by Olly (9 Dec additional features, amended; 15 Dec post-2.0.6 tests, rev 4). 2.0.7 split into 2.0.7 to 2.0.10.
 - 2026-12-24: status section added for the 24 Dec 2026 build roadmap: Stage 0 (2.0.8) marked done (tagged 2.0.8 at 7067842, release published) with the Stage 0 Windows verification results; Stage 1 (2.0.9) recorded as next / active gate, not started. Frozen sections and signed-off replans unchanged.
 - 2026-12-24: 24 Dec 2026 status section updated to the replanned Stage 1 (2.0.9) to Stage 3 (2.1.x) plan: Stage 1 (2.0.9) split into PR 1 (numeric guards: stage1 hub_revolve BSpline knot-interval guard and l_bracket impeller_probe ZeroDivisionError), PR 2 (PR B routing lock: bspline / pre-check gating) and PR 3 (manifest.json choke-point bundle, compact triage summary, and pre-B-Rep hygiene gate kept in 2.0.9); crease-preserving denoising moved deliberately from 2.0.9 to 2.1.0 into Stage 2 (2.1.0); Stage 0 (2.0.8) results filled in with the full Windows matrix. Frozen sections and signed-off replans unchanged.
+- 2026-12-25: 24 Dec 2026 status section synced for the 2.0.9 release: Stage 1 (2.0.9) marked DONE (PR #40 squash-merge cfceac3, tag 2.0.9, MeshSolid-2.0.9-windows.zip) with shipped items and open caveats (stage3 and x2b1941 unverified on 681d7a1 / cfceac3; stage1 .bat wall clock 1337.8 s vs report seconds 877.6 s unexplained); Stage 2 (2.1.0) marked NEXT with entry criteria (LIGHT_BRACKET solid generation deferred to 2.1.0; focus on R3 saddle/setback seam behavior and targeted below_keep_fraction checks on R17/R18). Frozen sections and signed-off replans unchanged.
 
-## Build roadmap status, 24 Dec 2026 (Stage 0 done, Stage 1 next)
+## Build roadmap status, 24 Dec 2026 (Stage 0 done, Stage 1 next; updated 25 Dec 2026: Stage 1 done, Stage 2 next)
 
 This section records the status of the 24 Dec 2026 build roadmap (Stages 0 to 3). It is a
 status record only. It does not change the frozen sections or the signed-off replans above,
 and any change to those still needs a replan that Olly signs off.
 
-Sequence: Stage 0 (2.0.8, DONE) -> Stage 1 (2.0.9, NEXT) -> Stage 2 (2.1.0, BACKLOG) -> Stage 3 (2.1.x, BACKLOG).
-Active stage: Stage 1 (2.0.9) is the next gate and has not started.
+Sequence: STAGE 0 (2.0.8): DONE -> STAGE 1 (2.0.9): DONE -> STAGE 2 (2.1.0): NEXT -> STAGE 3 (2.1.x): BACKLOG.
+Active stage: Stage 2 (2.1.0) is the next stage. Stage 1 (2.0.9) is released (tag 2.0.9 at cfceac3).
 Updated 24 Dec 2026 to the replanned 2.0.9 PR stack: Stage 1 is split into PR 1 (numeric
 guards), PR 2 (PR B routing lock) and PR 3 (manifest.json choke-point bundle, compact
 triage summary and pre-B-Rep hygiene gate, kept in 2.0.9); crease-preserving denoising
@@ -681,7 +682,27 @@ Released:
 - Lightweight tag 2.0.8 (7067842) published with MeshSolid-2.0.8-windows.zip.
 - Stray release-note line trimmed on the GitHub release page.
 
-### Stage 1 (2.0.9): NEXT / ACTIVE GATE (locked, not started)
+### Stage 1 (2.0.9): DONE
+
+Released 25 Dec 2026.
+
+- Merge SHA cfceac37043976337a98e473cf91f2f6cab2c893 (PR #40 squash-merge, the 2.0.9 release prep). PRs #37, #38 and #39 shipped the Stage 1 changes.
+- Tag 2.0.9 at cfceac37043976337a98e473cf91f2f6cab2c893. GitHub release published with MeshSolid-2.0.9-windows.zip (625,494 bytes, SHA-256 c8ac4ad948060be58020f02d33640eb519b24313ac2c11ff9a0d512055996756).
+
+Key shipped items (Windows verification on main @ 681d7a1, 25 Dec 2026):
+
+- cell_precheck: LIGHT_BRACKET (builder="cell") skipped cell_decomposition on the pre-check (3 bspline regions [3, 7, 13]); bracket_cell 94.8 s vs 327.8 s, no 240 s cell stall.
+- 2.0.9-choke-v1 manifest.json, compact triage_summary and pre-B-Rep hygiene gate (meshsolid/manifest.py). stage1 intake hygiene flagged quarantine_recommended (not_watertight, 312 non-manifold edges, winding_inconsistent, 205 duplicate faces).
+- _dedupe_profile_points -> clean BuilderFailed: stage1 hub_revolve profile construction failed with BSplineProfileError instead of an uncaught OCC error. stage1 report seconds 877.6 s (load_repair 471.6 s + impeller 305.0 s + impeller_probe 98.6 s + normalise 2.4 s).
+- no_piece_diag per-piece sliver/drop telemetry: R17 and R18 dropped for below_keep_fraction, sliver_count: 0.
+
+Open caveats / 2.0.9 verification gaps:
+
+- stage3 and x2b1941 remain unverified on 681d7a1 / cfceac3.
+- stage1 .bat outer wall clock (1337.8 s) vs report seconds (877.6 s) delta still unexplained.
+
+Original Stage 1 plan (24 Dec 2026), kept for the record:
+
 
 Routing lock, numeric guards and evidence bundle, split into three PRs, one change per PR,
 each stopping at its own [GATE].
@@ -713,7 +734,16 @@ each stopping at its own [GATE].
 - Low-priority docs note: optionally trim "Builder hardening on 2.0.7.2. Not a release." from
   CHANGELOG.md during 2.0.9 release prep.
 
-### Stage 2 (2.1.0): typed toolkit, gears/pinions, denoising and bounded retry (backlog)
+### Stage 2 (2.1.0): NEXT (entry criteria)
+
+Entry criteria:
+
+- LIGHT_BRACKET solid generation remains deferred to 2.1.0.
+- Focus on R3 saddle/setback seam behavior (hybrid_export / handoff_parametric and targeted below_keep_fraction checks on R17/R18) rather than another blind auto sew.
+- Carry the open 2.0.9 caveats above: stage3 and x2b1941 unverified on 681d7a1 / cfceac3, and the unexplained stage1 .bat wall-clock delta.
+
+Planned Stage 2 items:
+
 
 - Crease-preserving denoising [MOVED DELIBERATELY FROM 2.0.9]: smooth flat / noisy interior
   patches while locking sharp dihedral edges for brackets and blocks, gated by opt-in / intake
