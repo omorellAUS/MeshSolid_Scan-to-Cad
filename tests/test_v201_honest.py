@@ -24,13 +24,13 @@ import scoreboard
 
 
 def test_version_is_2_0_7_1():
-    assert __version__ == "2.0.9"
+    assert __version__ == "2.1.0"
     bat = (ROOT / "INSTALL_MeshSolid.bat").read_bytes()
-    assert b"2.0.9" in bat and b"2.0.0" not in bat and b"2.0.6" not in bat
+    assert b"2.1.0" in bat and b"2.0.0" not in bat and b"2.0.6" not in bat
     assert b"\r\n" in bat and bat.count(b"\n") == bat.count(b"\r\n")
-    assert "2.0.9" in (ROOT / "package.xml").read_text()
-    assert "2.0.9" in (ROOT / "freecad_addin/MeshSolid/package.xml").read_text()
-    assert "2.0.9" in (ROOT / "fusion_addin/MeshSolid/MeshSolid.manifest").read_text()
+    assert "2.1.0" in (ROOT / "package.xml").read_text()
+    assert "2.1.0" in (ROOT / "freecad_addin/MeshSolid/package.xml").read_text()
+    assert "2.1.0" in (ROOT / "fusion_addin/MeshSolid/MeshSolid.manifest").read_text()
 
 
 def test_v1_and_v2_specs_are_unchanged_and_v3_is_tagged():
