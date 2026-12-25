@@ -415,6 +415,13 @@ def _save_report(rep, report_path):
         )
     except Exception as _ex:  # noqa: BLE001
         rep.setdefault("warnings", []).append(f"manifest generation skipped: {type(_ex).__name__}: {_ex}")
+    if "stage3a_taxonomy" not in rep:
+        # Stage 3A PR 2: keep the taxonomy on report.json even if manifest generation was skipped.
+        try:
+            from .failure_taxonomy import classify_failure_taxonomy
+            rep["stage3a_taxonomy"] = classify_failure_taxonomy(rep)
+        except Exception as _tx:  # noqa: BLE001
+            rep.setdefault("warnings", []).append(f"stage3a taxonomy skipped: {type(_tx).__name__}: {_tx}")
     if report_path:
         Path(report_path).write_text(json.dumps(rep, indent=2, default=_js))
 
