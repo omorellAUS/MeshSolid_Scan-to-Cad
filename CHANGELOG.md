@@ -1,3 +1,25 @@
+# MeshSolid 2.0.9
+
+Stage 1 builder diagnostics and intake triage on 2.0.8.
+
+- PR #37 (`97d2755`): `impeller_probe` zero-weight guard, and `hub_revolve` `_dedupe_profile_points` so a collapsed B-spline profile ends as a clean `BuilderFailed` instead of an uncaught `Standard_ConstructionError`.
+- PR #38 (`7b21a2a`): PR B `cell_precheck` skip before `cell_decomposition`, diagnostic-only `_bspline_routing_diag`, and `no_piece_diag` per-piece sliver and drop-reason metrics. Existing `no_piece_diag` keys are kept.
+- PR #39 (`681d7a1`): `2.0.9-choke-v1` `manifest.json` ranked choke-point bundle, compact `triage_summary`, and a non-aborting pre-B-Rep hygiene gate.
+
+Stage 1 Windows verification on main @ `681d7a1` (25 Dec 2026):
+
+- `bracket_cell` (`LIGHT_BRACKET.stl`, `--builder cell`): `builder_failed` (exit 4) in 94.8 s, versus 327.8 s on the Stage 0 `bracket_cell_nf` run. `cell_precheck` skipped `cell_decomposition` (3 bspline/freeform regions [3, 7, 13], 33 unique surfaces), so the 240 s cell budget was not spent. `bracket_cell.manifest.json` written; intake hygiene `clean`.
+- `bracket_auto` (`LIGHT_BRACKET.stl`, `auto`): `builder_failed` (exit 4) in 236.4 s. `manifest.json` ranked `sew_build_fault` first (`tangent_contacts=28`, `free_edges=111`, `free_edge_delta=+2`, `dropped_pieces=279`, `regions_without_piece=[17, 18]`). `no_piece_diag` for R17 (area fraction 0.487) and R18 (0.478) records `below_keep_fraction` with `sliver_count: 0`. Region R3 is `guarded_bspline_saddle` under `route_feature_check`.
+- `stage1` (`STAGE1.stl`, `auto`): `builder_failed` (exit 4) in 877.6 s. `_dedupe_profile_points` reported `BSplineProfileError: BSpline profile has fewer than 2 distinct points after removing points closer than 1e-07 mm`, and the run ended as `BuilderFailed` with no uncaught `Standard_ConstructionError`. Intake hygiene `quarantine_recommended` (`not_watertight`, 312 non-manifold edges, `winding_inconsistent`, 205 duplicate faces, 59 disconnected components).
+
+`stage1` runtime: the report `seconds` field is 877.625 s. `stage_times` are `load_repair` 471.602 s, `normalise` 2.406 s, `impeller_probe` 98.621 s, and `impeller` 304.994 s (sum 877.623 s). The log has one `[impeller] start hub_revolve` and one `BuilderFailed`, then `done`. The 877.6 s is compute, mostly `load_repair` on the 3,852,832-face input (recognition later uses the 300,000-face mesh). It is not `_dedupe_profile_points` overhead and not a retry loop. The batch wrapper printed `elapsed=1337.8s` for the same process; that wall time is outside the report `stage_times` and is not broken down in the log.
+
+Not verified on `681d7a1`: `stage3` and `x2b1941` (private Windows scans, not re-run in the Stage 1 spot-check).
+
+### Shipped files
+
+- `meshsolid/manifest.py`
+
 # MeshSolid 2.0.8
 
 Builder hardening on 2.0.7.2. Not a release.
