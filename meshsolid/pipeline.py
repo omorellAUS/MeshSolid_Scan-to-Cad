@@ -122,6 +122,9 @@ class Params:
     fuse_bench: bool = False         # opt-in OpenCASCADE parallel/glue timings; off leaves the default solid
     fuse_fast: bool = False          # off: classic fuse. on: try one parallel glue fuse, then classic
     fillets: str = "off"             # off | ladder. off leaves every edge sharp
+    # 2.1.0 PR 2: opt-in crease-preserving denoising. off (default) changes nothing; on always denoises;
+    # auto denoises noisy scans / hygiene-flagged meshes and skips clean CAD tessellations.
+    crease_denoise: str = "off"      # off | on | auto
     # Per-stage caps (seconds). With a run budget the cap is shortened to the time still left.
     stage_limits: dict = field(default_factory=lambda: {
         "load_repair": 120.0,
@@ -1026,6 +1029,21 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         rep["stages"]["hygiene"] = inspect_mesh_hygiene(mesh, mrep)
     except Exception as _ex:  # noqa: BLE001
         rep["stages"]["hygiene"] = {"hygiene_status": "unknown", "error": f"{type(_ex).__name__}: {_ex}"}
+    # 2.1.0 PR 2: opt-in crease-preserving denoise, after hygiene/normalise and before segmentation.
+    # Default "off": the mesh object is passed through untouched.
+    _cd_mode = str(getattr(pr, "crease_denoise", "off") or "off")
+    if _cd_mode.strip().lower() == "off":
+        from .crease_denoise import run_crease_denoise_stage
+        mesh, rep["stages"]["crease_denoise"] = run_crease_denoise_stage(
+            mesh, "off", rep["stages"].get("hygiene"), rep.get("input_class"))
+    else:
+        try:
+            from .crease_denoise import run_crease_denoise_stage
+            mesh, rep["stages"]["crease_denoise"] = run_crease_denoise_stage(
+                mesh, _cd_mode, rep["stages"].get("hygiene"), rep.get("input_class"))
+        except Exception as _cd_ex:  # noqa: BLE001
+            rep["stages"]["crease_denoise"] = {"applied": False, "mode": _cd_mode,
+                                               "reason": f"error:{type(_cd_ex).__name__}: {_cd_ex}"}
     rep["mesh"] = {"vertices": len(mesh.vertices), "faces": len(mesh.faces),
                    "bounds": mesh.bounds.tolist(), "area": float(mesh.area),
                    "volume": float(mesh.volume) if mesh.is_watertight else None}
