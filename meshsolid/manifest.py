@@ -1011,6 +1011,14 @@ def write_manifest(
         deviation_ply_path=deviation_ply_path,
     )
     rep["triage_summary"] = manifest["triage_summary"]
+    # Stage 3A PR 2: additive failure-stage taxonomy (diagnostic only; 2.0.9-choke-v1 schema unchanged).
+    try:
+        from .failure_taxonomy import classify_failure_taxonomy
+        taxonomy = classify_failure_taxonomy(rep)
+    except Exception as _tx:  # noqa: BLE001
+        taxonomy = {"schema_version": "3a-taxonomy-v1", "error": f"{type(_tx).__name__}: {_tx}"}
+    manifest["stage3a_taxonomy"] = taxonomy
+    rep["stage3a_taxonomy"] = taxonomy
     mpath = manifest_path_for(report_path)
     if mpath is not None:
         mpath.parent.mkdir(parents=True, exist_ok=True)
