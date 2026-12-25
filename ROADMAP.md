@@ -1,6 +1,6 @@
 # MeshSolid Roadmap
 
-**Repository Baseline:** `main` @ `870f5a6` (`870f5a6d5456f8b079040454032c52fb9fa39678`)
+**Repository Baseline:** `main` @ `acb7be4` (`acb7be4435cab00ebb1d50a87fbddf0c9756844a`)
 **Pinned Stable Release:** `2.0.9` @ `efc2176` (proprietary-licensed baseline)
 **License:** Oliver Ross Morell — Personal, Non-Commercial (proprietary)
 
@@ -46,29 +46,29 @@ Before tagging `2.1.0` or cutting Stage 3 feature PRs, execute the packaged Wind
 ### Stage 3A — Bracket Builder (Clean CAD-to-STL & Prismatic Parts)
 *Problem:* Noise-free CAD bodies converted to STL still fail to rebuild due to lossy BREP-to-facet collapse, fitted-normal skew (`0.01°–0.1°`) causing OCC boolean slivers, and premature fillet failures aborting the whole solid.
 
-- [ ] **3A.1 — Clean CAD-to-STL Fixture Lane & Failure Taxonomy (`feat/3a-bracket-taxonomy`)**
+- [x] **3A.1 — Clean CAD-to-STL Fixture Lane & Failure Taxonomy (PR #49, `c4809d0`)**
   - Add a dedicated clean-STL fixture category (`LIGHT_BRACKET`, L-bracket, gusseted plate, clevis/lug) separate from noisy raw scans.
   - Emit exact failure-stage taxonomy in `report` / `manifest.json`: `segmentation`, `primitive_fit`, `sketch_loop_closure`, `boolean_cut`, or `fillet_stitch` (distinguishing topology failure from fidelity drift).
-- [ ] **3A.2 — Primitive Clustering & Exact Snapping (`feat/3a-bracket-builder`)**
+- [x] **3A.2 — Primitive Clustering & Exact Snapping (PR #50, `df42150`)**
   - Cluster near-coplanar faces into exact datum planes; extract cylindrical hole/boss axes and radii with outlier rejection.
   - Snap near-parallel/orthogonal normals and co-axial centers prior to building solids to eliminate sliver faces from minor tessellation/fitting skew.
-- [ ] **3A.3 — Deterministic Feature Order & Deferred Fillet Fallback**
+- [x] **3A.3 — Deterministic Feature Order & Deferred Fillet Fallback (PR #50, `df42150`)**
   - Enforce rebuild order: base datum/primary extrusion → ribs/gussets → through-holes/counterbores → **fillets last**.
   - When a fillet or saddle fails OCC intersection, retain the valid closed base solid (`TopAbs_SOLID`, `BRepCheck_Analyzer`, `free_edges == 0`) and route only the failed fillet region into `hybrid_export` / quarantine with `silent_drops == 0`.
 
 ### Stage 3B — Impeller Surface-Fitting Parameterization Rebuild (`STAGE3` & Multi-Scan)
 *Problem:* Washboard ripples on Stage 3 vanes and rough/pinched inducer leading-edge fillets near the nose cone recur across multiple distinct impeller scans—confirming a surface-fitting parameterization defect rather than one-off scan noise.
 
-- [ ] **3B.1 — Decouple Hub, Nose-Cone & Root Fillet (`feat/3b-impeller-param-fit`)**
+- [x] **3B.1 — Decouple Hub, Nose-Cone & Root Fillet (PR #51, `acb7be4`)**
   - Reconstruct axisymmetric hub and shroud meridians (revolution profile) first; split the nose-cone pole and root fillet out of the blade surface fit, then trim/intersect blades cleanly.
   - Exit gate: axial cross-sections at the nose-cone junction show no cusps, pole spikes, or pinched transitions before blade intersection.
-- [ ] **3B.2 — Shared `(u, v)` Blade Parameterization**
+- [x] **3B.2 — Shared `(u, v)` Blade Parameterization (PR #51, `acb7be4`)**
   - Normalize chordwise (`u`, leading edge → trailing edge) and spanwise (`v`, hub → shroud) coordinates across all blades using a shared camber/meanline frame before solving control points.
   - Exit gate: adjacent passages show aligned, kink-free iso-curves with no out-of-phase ripples.
-- [ ] **3B.3 — Curvature Regularization & Knot Discipline**
+- [x] **3B.3 — Curvature Regularization & Knot Discipline (PR #51, `acb7be4`)**
   - Lower initial spline degree/span count and add second-derivative (curvature/fairing) regularization plus C1/G1 tangency constraints at root-fillet boundaries instead of over-fitting high-frequency knots.
   - Exit gate: curvature combs along mid-span and root-fillet sections show monotonic arcs without sign reversals across multiple impeller scans.
-- [ ] **3B.4 — Zone-Split Verification & Parametric Handoff**
+- [x] **3B.4 — Zone-Split Verification & Parametric Handoff (PR #51, `acb7be4`)**
   - Keep `_GridInterp2` finite-fill/clamping active on gridded capture inputs.
   - Evaluate rebuilt blades against the **raw input mesh** using separate zone limits (blade flank vs. leading-edge/root fillet); route unrecoverable zones straight to `handoff_parametric` rather than adding smoothing passes.
 
