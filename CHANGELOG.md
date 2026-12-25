@@ -1,3 +1,23 @@
+# MeshSolid 2.1.0
+
+Stage 2 hybrid export, crease-preserving denoising, toolkit actions, and gear/pinion gating on 2.0.9. Not a release. Tag `2.1.0` and the GitHub Release stay uncreated until live Windows verification.
+
+- PR #42 (`efc2176`): licence switched to personal non-commercial use, with `package.xml` licence metadata updated and `LICENSE` included by `scripts/pack_install_zip.py`. Tag `2.0.9` was re-pointed to `efc2176`.
+- PR #43 (`36178e0`): `hybrid_export` quarantine accounting (`input_faces == exported_faces + quarantined_faces`, `silent_drops == 0`) and the R17/R18 non-sliver near-threshold diagnostic gate (`diagnostic_hybrid_only`).
+- PR #44 (`2646bfa`): opt-in crease-preserving denoising. `Params.crease_denoise` default remains `"off"`, so deviation stays pinned against the raw input mesh.
+- PR #45 (`cf6a6f5`): 8 typed idempotent toolkit actions (`intake_check`, `remesh_crease`, `sdf_heal`, `build_candidate`, `quarantine_region`, `tune_tol`, `hybrid_export`, `verify_solid`) and a bounded 1-2 pass critique-retry with the `prev_free_edges` early exit.
+- PR #46 (`960077d`): separate gear/pinion tooth-flank and root-fillet rms/p95 gates, explicit `handoff_parametric` signalling, and `_GridInterp2` `.npz` fallback validation.
+
+Live Windows verification is **pending** (not yet run): `run_210_stage2_tests.bat` on `LIGHT_BRACKET`, `STAGE3`, `x2b1941`, and `PINION_A`, including the `.bat` wall-clock vs report `seconds` timing deltas, the raw-mesh deviation check, `hybrid_export` `silent_drops == 0` on `LIGHT_BRACKET`, and `gear_gate` / `handoff_parametric` telemetry on `PINION_A`.
+
+### Shipped files
+
+- `meshsolid/hybrid_export.py`
+- `meshsolid/crease_denoise.py`
+- `meshsolid/toolkit.py`
+- `meshsolid/critique_retry.py`
+- `meshsolid/gear_gate.py`
+
 # MeshSolid 2.0.9
 
 Stage 1 builder diagnostics and intake triage on 2.0.8.

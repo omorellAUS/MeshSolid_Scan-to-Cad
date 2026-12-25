@@ -2,7 +2,7 @@
 <package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
   <name>MeshSolid</name>
   <description>Mesh (scan, STL) to one Part solid with the meshsolid engine, with review and recorded parameters</description>
-  <version>2.0.9</version>
+  <version>2.1.0</version>
   <date>2026-11-16</date>
   <maintainer email="">Olly Ross</maintainer>
   <license file="LICENSE">Proprietary - Personal Non-Commercial Only (See LICENSE)</license>

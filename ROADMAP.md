@@ -615,15 +615,16 @@ is not agent time, so the 3 h timebox holds.
 - 2026-12-24: status section added for the 24 Dec 2026 build roadmap: Stage 0 (2.0.8) marked done (tagged 2.0.8 at 7067842, release published) with the Stage 0 Windows verification results; Stage 1 (2.0.9) recorded as next / active gate, not started. Frozen sections and signed-off replans unchanged.
 - 2026-12-24: 24 Dec 2026 status section updated to the replanned Stage 1 (2.0.9) to Stage 3 (2.1.x) plan: Stage 1 (2.0.9) split into PR 1 (numeric guards: stage1 hub_revolve BSpline knot-interval guard and l_bracket impeller_probe ZeroDivisionError), PR 2 (PR B routing lock: bspline / pre-check gating) and PR 3 (manifest.json choke-point bundle, compact triage summary, and pre-B-Rep hygiene gate kept in 2.0.9); crease-preserving denoising moved deliberately from 2.0.9 to 2.1.0 into Stage 2 (2.1.0); Stage 0 (2.0.8) results filled in with the full Windows matrix. Frozen sections and signed-off replans unchanged.
 - 2026-12-25: 24 Dec 2026 status section synced for the 2.0.9 release: Stage 1 (2.0.9) marked DONE (PR #40 squash-merge cfceac3, tag 2.0.9, MeshSolid-2.0.9-windows.zip) with shipped items and open caveats (stage3 and x2b1941 unverified on 681d7a1 / cfceac3; stage1 .bat wall clock 1337.8 s vs report seconds 877.6 s unexplained); Stage 2 (2.1.0) marked NEXT with entry criteria (LIGHT_BRACKET solid generation deferred to 2.1.0; focus on R3 saddle/setback seam behavior and targeted below_keep_fraction checks on R17/R18). Frozen sections and signed-off replans unchanged.
+- 2026-12-25: 24 Dec 2026 status section synced for Stage 2 (2.1.0) close-out prep: PR #42 (efc2176 licence switch to personal non-commercial, package.xml / pack_install_zip.py cleanup, tag 2.0.9 re-pointed to efc2176, MeshSolid-2.0.9-windows.zip 626,159 bytes, SHA-256 0021b7e9024fff95f82182ec125514b1a44d5d796df87b404aaabac34174d17b) and Stage 2 PRs #43 (36178e0), #44 (2646bfa), #45 (cf6a6f5) and #46 (960077d) recorded as merged into main; Stage 2 (2.1.0) marked CODE COMPLETE — PENDING WINDOWS VERIFICATION (LIGHT_BRACKET, STAGE3, x2b1941, PINION_A, raw-mesh deviation check, and .bat wall-clock vs report seconds delta pending before tagging 2.1.0). Frozen sections and signed-off replans unchanged.
 
-## Build roadmap status, 24 Dec 2026 (Stage 0 done, Stage 1 next; updated 25 Dec 2026: Stage 1 done, Stage 2 next)
+## Build roadmap status, 24 Dec 2026 (Stage 0 done, Stage 1 next; updated 25 Dec 2026: Stage 1 done, Stage 2 code complete, pending Windows verification)
 
 This section records the status of the 24 Dec 2026 build roadmap (Stages 0 to 3). It is a
 status record only. It does not change the frozen sections or the signed-off replans above,
 and any change to those still needs a replan that Olly signs off.
 
-Sequence: STAGE 0 (2.0.8): DONE -> STAGE 1 (2.0.9): DONE -> STAGE 2 (2.1.0): NEXT -> STAGE 3 (2.1.x): BACKLOG.
-Active stage: Stage 2 (2.1.0) is the next stage. Stage 1 (2.0.9) is released (tag 2.0.9 at cfceac3).
+Sequence: STAGE 0 (2.0.8): DONE -> STAGE 1 (2.0.9): DONE -> STAGE 2 (2.1.0): CODE COMPLETE — PENDING WINDOWS VERIFICATION -> STAGE 3 (2.1.x): BACKLOG.
+Active stage: Stage 2 (2.1.0) is code complete on main @ 960077d and pending live Windows verification. Stage 1 (2.0.9) is released. Tag 2.0.9 was later re-pointed by PR #42 to efc2176. The Stage 1 release record below still names the original tag commit cfceac3.
 Updated 24 Dec 2026 to the replanned 2.0.9 PR stack: Stage 1 is split into PR 1 (numeric
 guards), PR 2 (PR B routing lock) and PR 3 (manifest.json choke-point bundle, compact
 triage summary and pre-B-Rep hygiene gate, kept in 2.0.9); crease-preserving denoising
@@ -734,7 +735,22 @@ each stopping at its own [GATE].
 - Low-priority docs note: optionally trim "Builder hardening on 2.0.7.2. Not a release." from
   CHANGELOG.md during 2.0.9 release prep.
 
-### Stage 2 (2.1.0): NEXT (entry criteria)
+### Stage 2 (2.1.0): CODE COMPLETE — PENDING WINDOWS VERIFICATION
+
+Merged into main (not tagged as 2.1.0):
+
+- PR #42 (`efc2176`): licence switched to personal non-commercial use; `package.xml` licence metadata and `scripts/pack_install_zip.py` updated so the install zip includes `LICENSE`. Tag `2.0.9` re-pointed to `efc2176`. Rebuilt `MeshSolid-2.0.9-windows.zip` is 626,159 bytes, SHA-256 `0021b7e9024fff95f82182ec125514b1a44d5d796df87b404aaabac34174d17b`.
+- PR #43 (`36178e0`): `hybrid_export` quarantine accounting and the R17/R18 non-sliver diagnostic gate.
+- PR #44 (`2646bfa`): opt-in crease-preserving denoising, default `"off"`.
+- PR #45 (`cf6a6f5`): 8 typed idempotent toolkit actions and bounded 1-2 pass critique-retry.
+- PR #46 (`960077d`): separate gear/pinion tooth-flank and root-fillet gates, `handoff_parametric` signalling, and `_GridInterp2` validation.
+
+Pending before tagging `2.1.0` (live Windows results not yet in):
+
+- `LIGHT_BRACKET`, `STAGE3`, `x2b1941`, and `PINION_A` via `run_210_stage2_tests.bat`.
+- Final deviation pinned against the raw input mesh (not a denoised copy), including when crease denoising is enabled.
+- `.bat` wall-clock vs report `seconds` delta (the open 1337.8 s vs 877.6 s caveat).
+
 
 Entry criteria:
 
