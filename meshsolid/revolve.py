@@ -29,6 +29,8 @@ class RevolveResult:
     profile: list = field(default_factory=list)       # [{"region", "kind", "from", "to", "synthesised"}]
     synthesised: list = field(default_factory=list)
     dropped_segments: list = field(default_factory=list)
+    bridged_segments: list = field(default_factory=list)
+    shoulder_chain_diag: dict = field(default_factory=dict)
     holes_cut: list = field(default_factory=list)
     unmodelled_regions: list = field(default_factory=list)
     profile_refits: list = field(default_factory=list)
@@ -148,12 +150,16 @@ def _intersections(A, B, tol):
     return out
 
 
-def _segments(curve, X, rid, gap, Xall=None, small_gap=None, lim=None):
+def _segments(curve, X, rid, gap, Xall=None, small_gap=None, lim=None, face_X=None, bridged_out=None):
     """Split the data of one region along its curve into intervals (separated by > gap).  With Xall
     (all scan vertices in (r, z)), a shorter gap (> small_gap) also splits when the profile visibly
     leaves the curve inside it: scan points projecting into the gap all lie > lim off the curve (e.g.
-    the tooth tips between the groove floors of a labyrinth seal, which one coaxial region spans)."""
+    the tooth tips between the groove floors of a labyrinth seal, which one coaxial region spans).
+    With face_X ((M, 3, 2) triangle vertices of this region in (r, z)), a candidate gap that is
+    directly spanned by triangles of the same region (e.g. long CAD-tessellated cylinder/cone/plane
+    facets with vertices only on the end rings) is kept intact rather than shattered into tiny rings."""
     t = _param(curve, X)
+    m = 0.0
     if curve[0] == "circle":                 # unwrap around the mean direction
         m = math.atan2(np.mean(np.sin(t)), np.mean(np.cos(t)))
         t = m + np.angle(np.exp(1j * (t - m)))
@@ -178,6 +184,29 @@ def _segments(curve, X, rid, gap, Xall=None, small_gap=None, lim=None):
                     add.append(c)
             if add:
                 cuts = np.unique(np.r_[cuts, add]).astype(int)
+    if face_X is not None and len(face_X) and len(cuts):
+        tf = _param(curve, np.asarray(face_X, float).reshape(-1, 2)).reshape(-1, 3)
+        if curve[0] == "circle":
+            tf = m + np.angle(np.exp(1j * (tf - m)))
+            tf = tf[(tf.max(axis=1) - tf.min(axis=1)) < math.pi]
+        if len(tf):
+            f_lo = tf.min(axis=1)
+            f_hi = tf.max(axis=1)
+            kept_cuts = []
+            scale = float(curve[2]) if curve[0] == "circle" else 1.0
+            for c_idx in cuts:
+                a, b = float(o[c_idx]), float(o[c_idx + 1])
+                mg = 0.05 * (b - a)
+                if np.any((f_lo <= a + mg) & (f_hi >= b - mg)):
+                    if bridged_out is not None:
+                        bridged_out.append({
+                            "region": rid,
+                            "action": "face_span_kept",
+                            "t_gap_mm": round(float(b - a) * scale, 4),
+                        })
+                else:
+                    kept_cuts.append(c_idx)
+            cuts = np.asarray(kept_cuts, dtype=int)
     segs = []
     lo = 0
     for hi in list(cuts) + [len(o) - 1]:
@@ -238,8 +267,94 @@ def _suppress_overlaps(segs, tol, res):
     return [segs[i] for i in sorted(kept)]
 
 
-def _chain(segs):
-    """Greedy end-to-end chaining into one loop, starting from the longest segment.  Step faces made by
+def _z_span(seg_list):
+    if not seg_list:
+        return 0.0
+    zs = [float(s["E0"][1]) for s in seg_list] + [float(s["E1"][1]) for s in seg_list]
+    return round(max(zs) - min(zs), 4)
+
+
+def _bridge_short_segments(segs, tol, res):
+    """Separate segments > 2*tol from short (<= 2*tol) shoulder/chamfer spans.  Instead of
+    hard-dropping short spans that sit in a shoulder gap between two valid adjacent segments,
+    snap/bridge them into the adjacent segments and record explicit diagnostics in
+    res.bridged_segments; genuinely isolated slivers still go to res.dropped_segments."""
+    min_len = 2 * tol
+    keep = [s for s in segs if float(np.linalg.norm(s["E1"] - s["E0"])) > min_len]
+    short = [s for s in segs if float(np.linalg.norm(s["E1"] - s["E0"])) <= min_len]
+    axial_span_before = _z_span(keep)
+    bridge_lim = max(2.5, 25 * tol)
+    dropped_short = []
+    added_bridges = []
+    bridged_pairs = set()
+    for s in short:
+        m = 0.5 * (s["E0"] + s["E1"])
+        slen = float(np.linalg.norm(s["E1"] - s["E0"]))
+        # find the two nearest distinct kept segments' endpoints to this short segment's midpoint
+        cands = []
+        for idx, kseg in enumerate(keep):
+            d0 = float(np.linalg.norm(kseg["E0"] - m))
+            d1 = float(np.linalg.norm(kseg["E1"] - m))
+            if d0 <= d1:
+                cands.append((d0, idx, kseg["E0"]))
+            else:
+                cands.append((d1, idx, kseg["E1"]))
+        cands.sort(key=lambda x: x[0])
+        bridged = False
+        if len(cands) >= 2:
+            dA, idxA, pA = cands[0]
+            dB, idxB, pB = cands[1]
+            gap_ab = float(np.linalg.norm(pB - pA))
+            if (max(dA, dB) <= bridge_lim and gap_ab > min_len
+                    and dA + dB <= gap_ab + max(1.0, 10 * tol)):
+                A, B = keep[idxA], keep[idxB]
+                xs = _intersections(A["curve"], B["curve"], tol)
+                has_clean_ix = any(float(np.linalg.norm(x - m)) <= max(2.0 * gap_ab, 2.0) for x in xs)
+                pair_key = (min(idxA, idxB), max(idxA, idxB))
+                if not has_clean_ix and gap_ab <= bridge_lim and pair_key not in bridged_pairs:
+                    dvec = (pB - pA) / gap_ab
+                    added_bridges.append({
+                        "region": s["region"],
+                        "curve": ("line", pA.copy(), dvec),
+                        "t0": 0.0,
+                        "t1": gap_ab,
+                        "n": max(int(s.get("n", 0)), 8),
+                        "E0": pA.copy(),
+                        "E1": pB.copy(),
+                        "tm": 0.5 * gap_ab,
+                        "fixed": True,
+                        "bridged_from": s["region"],
+                    })
+                    bridged_pairs.add(pair_key)
+                    res.bridged_segments.append({
+                        "region": s["region"],
+                        "action": "bridged_gap",
+                        "length_mm": round(slen, 4),
+                        "bridge_length_mm": round(gap_ab, 4),
+                        "between_regions": [A["region"], B["region"]],
+                    })
+                else:
+                    res.bridged_segments.append({
+                        "region": s["region"],
+                        "action": "snapped_to_adjacent_intersection",
+                        "length_mm": round(slen, 4),
+                        "between_regions": [A["region"], B["region"]],
+                    })
+                bridged = True
+        if not bridged:
+            dropped_short.append({"region": s["region"], "why": "shorter than 2 tol"})
+    res.dropped_segments = dropped_short
+    return keep + added_bridges, {
+        "short_total": len(short),
+        "dropped_short_count": len(dropped_short),
+        "axial_span_before": axial_span_before,
+    }
+
+
+def _chain(segs, diag_out=None):
+    """Bidirectional greedy end-to-end chaining into one loop, starting from the longest segment.
+    Growing from both ends prevents early loop closure when the longest segment lies mid-shaft
+    (e.g. gear:tip on a bored/stepped pinion whose lower flange lies past E0).  Step faces made by
     a previous call (tangent to a blend arc) are rebuilt, so they are removed first."""
     segs[:] = [x for x in segs if x.get("tangent_for") is None]
     L = [float(np.linalg.norm(s["E1"] - s["E0"])) for s in segs]
@@ -247,23 +362,44 @@ def _chain(segs):
     used = {order[0][0]}
     start = segs[order[0][0]]["E0"]
     cur = segs[order[0][0]]["E1"]
+    bwd_steps = 0
     while True:
-        best = None
+        best_fwd = None
+        best_bwd = None
         for i, s in enumerate(segs):
             if i in used:
                 continue
             for rev, e in ((False, s["E0"]), (True, s["E1"])):
                 d = float(np.linalg.norm(e - cur))
-                if best is None or d < best[0]:
-                    best = (d, i, rev)
+                if best_fwd is None or d < best_fwd[0]:
+                    best_fwd = (d, i, rev)
+            # Prepending before start: segment's exit must meet start (rev=False exits at E1; rev=True at E0)
+            for rev, e_exit in ((False, s["E1"]), (True, s["E0"])):
+                d = float(np.linalg.norm(e_exit - start))
+                if best_bwd is None or d < best_bwd[0]:
+                    best_bwd = (d, i, rev)
         dclose = float(np.linalg.norm(start - cur))
-        if best is None or (dclose <= best[0] and len(order) >= 3):
+        if best_fwd is None and best_bwd is None:
             break
-        _, i, rev = best
-        order.append((i, rev))
-        used.add(i)
-        s = segs[i]
-        cur = s["E0"] if rev else s["E1"]
+        df = best_fwd[0] if best_fwd is not None else float("inf")
+        db = best_bwd[0] if best_bwd is not None else float("inf")
+        if dclose <= min(df, db) and len(order) >= 3:
+            break
+        if df <= db:
+            _, i, rev = best_fwd
+            order.append((i, rev))
+            used.add(i)
+            s = segs[i]
+            cur = s["E0"] if rev else s["E1"]
+        else:
+            _, i, rev = best_bwd
+            order.insert(0, (i, rev))
+            used.add(i)
+            s = segs[i]
+            start = s["E1"] if rev else s["E0"]
+            bwd_steps += 1
+    if diag_out is not None:
+        diag_out["bwd_steps"] = bwd_steps
     # insert left-over segments (fillets the greedy walk stepped over) into the joint they bridge
     used = {o[0] for o in order}
     changed = True
@@ -581,7 +717,9 @@ def build_revolve(mesh, regions, labels, tol, min_frac=0.85, gear=None, screw=No
                 for sid, c2, Xs in _axisym_bands((P + a0)[~inl], X2[~inl], a0, u, tol, r.id, res):
                     segs += _segments(c2, Xs, sid, gap, Xall=X0, small_gap=max(0.3, 4 * tol), lim=max(0.3, 5 * tol))
             X2 = X2[inl]
-        segs += _segments(curves[r.id], X2, r.id, gap, Xall=X0, small_gap=max(0.3, 4 * tol), lim=max(0.3, 5 * tol))
+        _fX = X0[Fc[rf_(r)]] if r.id not in axisym_ids else None
+        segs += _segments(curves[r.id], X2, r.id, gap, Xall=X0, small_gap=max(0.3, 4 * tol), lim=max(0.3, 5 * tol),
+                          face_X=_fX, bridged_out=res.bridged_segments)
     segs += _unassigned_revolution_segments(mesh, labels, V, Fc, a0, u, tol, gap, X0, res, exclude=cap)
     if gear is not None:
         segs += _gear_blank_segments(gs, gp, V, a0, u)
@@ -599,9 +737,12 @@ def build_revolve(mesh, regions, labels, tol, min_frac=0.85, gear=None, screw=No
     if len(segs) < 3:
         res.reason = "fewer than 3 profile segments"
         return res
-    # drop tiny segments (shorter than 2 tol) - they cannot carry an edge
-    keep = [s for s in segs if np.linalg.norm(s["E1"] - s["E0"]) > 2 * tol]
-    res.dropped_segments = [{"region": s["region"], "why": "shorter than 2 tol"} for s in segs if s not in keep]
+    # bridge short shoulder/chamfer spans (<= 2 tol) into adjacent valid segments instead of hard-dropping
+    face_span_bridged = len(res.bridged_segments)
+    keep, _short_diag = _bridge_short_segments(segs, tol, res)
+    if len(keep) < 3:
+        res.reason = "fewer than 3 profile segments"
+        return res
     segs = _suppress_overlaps(keep, tol, res)
     # refit each straight profile segment's offset on ALL scan vertices near it (incl. unassigned
     # ones and those of duplicate fits dropped above); direction kept (it carries the snapped intent)
@@ -625,8 +766,10 @@ def build_revolve(mesh, regions, labels, tol, min_frac=0.85, gear=None, screw=No
             sg["E0"], sg["E1"] = _point(sg["curve"], sg["t0"]), _point(sg["curve"], sg["t1"])
             res.profile_refits.append({"region": sg["region"], "offset_mm": round(sh, 4), "points": int(k.sum())})
     segs = _split_steps(segs, Xall, tol, res)
+    _chain_diag = {}
     for _it in range(6):
-        order = _chain(segs)
+        _chain_diag = {}
+        order = _chain(segs, diag_out=_chain_diag)
         unused = [i for i in range(len(segs)) if i not in {o[0] for o in order}]
         chain = []
         for i, rev in order:
@@ -666,6 +809,14 @@ def build_revolve(mesh, regions, labels, tol, min_frac=0.85, gear=None, screw=No
         res.reason = "profile did not stabilise"
         return res
     res.dropped_segments += [{"region": segs[i]["region"], "why": "not on the profile loop"} for i in unused]
+    res.shoulder_chain_diag = {
+        "gaps_detected": int(face_span_bridged + _short_diag["short_total"]),
+        "gaps_bridged": int(len(res.bridged_segments)),
+        "dropped_short_count": int(_short_diag["dropped_short_count"]),
+        "axial_span_before": float(_short_diag["axial_span_before"]),
+        "axial_span_after": float(_z_span(chain)),
+        "fallback_used": bool(len(res.bridged_segments) > 0 or _chain_diag.get("bwd_steps", 0) > 0),
+    }
     # build the wire
     from OCP.GC import GC_MakeSegment, GC_MakeArcOfCircle
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeWire, BRepBuilderAPI_MakeFace
