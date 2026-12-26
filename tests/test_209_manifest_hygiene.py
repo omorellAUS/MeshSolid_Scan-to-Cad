@@ -377,3 +377,40 @@ def test_pipeline_run_emits_manifest_and_hygiene(tmp_path):
     assert loaded["exit_code"] == 0
     assert loaded["choke_points"]["intake_gate"]["hygiene_status"] == "clean"
     assert loaded["triage_summary"]["primary_choke_point"] == "none"
+
+
+def test_ok_accepted_run_with_dirty_intake_keeps_triage_none_and_accept_step():
+    """An ok + accept_step run (like x2b1941) must keep triage_summary.primary_choke_point='none'
+    and recommended_action='accept_step' while preserving raw intake_gate findings."""
+    rep = {
+        "version": "2.1.0",
+        "input": "synthetic_dirty_ok.stl",
+        "status": "ok",
+        "end_reason": "ok",
+        "accuracy": "organic",
+        "class_rms_mm": 0.1,
+        "class_p95_mm": 0.2,
+        "deviation": {
+            "accepted": True,
+            "summary": {
+                "vertex_to_solid_rms_gate_mm": 0.0891,
+                "vertex_to_solid_p95_gate_mm": 0.1530,
+            },
+        },
+        "stages": {
+            "hygiene": {
+                "hygiene_status": "quarantine_recommended",
+                "findings": ["not_watertight", "non_manifold_edges: 58", "duplicate_faces: 25"],
+                "recommended_action": "quarantine",
+                "is_watertight": False,
+                "non_manifold_edges": 58,
+                "duplicate_faces": 25,
+            },
+            "build": {"ok": True, "method": "impeller"},
+        },
+    }
+    m = build_manifest(rep)
+    assert m["triage_summary"]["primary_choke_point"] == "none"
+    assert m["triage_summary"]["recommended_action"] == "accept_step"
+    assert m["choke_points"]["intake_gate"]["hygiene_status"] == "quarantine_recommended"
+    assert "non_manifold_edges: 58" in m["choke_points"]["intake_gate"]["findings"]

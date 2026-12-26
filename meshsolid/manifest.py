@@ -833,11 +833,20 @@ def build_manifest(
 
     # ---- Compact triage summary (1-4 short deterministic lines) ----
     top_cp = ranked_choke_points[0]
-    primary_cp = top_cp["choke_point"] if top_cp["triggered"] else "none"
     top_regions = [e["region_id"] for e in region_evidence[:5]]
-    rec_action = top_cp["recommended_action"] if top_cp["triggered"] else (
-        "accept_step" if rc == 0 else "inspect_report"
+    accepted_ok = (
+        status == "ok"
+        and end_reason == "ok"
+        and signoff_action == "accept_step"
     )
+    if accepted_ok:
+        primary_cp = "none"
+        rec_action = "accept_step"
+    else:
+        primary_cp = top_cp["choke_point"] if top_cp["triggered"] else "none"
+        rec_action = top_cp["recommended_action"] if top_cp["triggered"] else (
+            "accept_step" if rc == 0 else "inspect_report"
+        )
 
     lines = [
         f"triage: status={status} end_reason={end_reason} exit={rc} primary_choke={primary_cp} action={rec_action}"
