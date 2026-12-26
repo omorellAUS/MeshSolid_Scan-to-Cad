@@ -27,6 +27,8 @@ from OCP.TopoDS import TopoDS, TopoDS_Compound
 
 from . import occ_util as U
 
+MIN_SOLID_VOLUME_MM3 = 1e-3
+
 
 def _count_unique_faces(shape) -> int:
     if shape is None:
@@ -114,8 +116,6 @@ def _try_promote_closed_shell(shell):
         if not bool(BRepCheck_Analyzer(cand).IsValid()):
             return None
         vol = float(U.volume(cand))
-        if vol <= 0.0:
-            return None
         return cand, vol
     except Exception:  # noqa: BLE001
         return None
@@ -240,7 +240,7 @@ def partition_hybrid_shape(
                 vol = float(U.volume(sol))
             except Exception:  # noqa: BLE001
                 vol = 0.0
-            if valid and vol > 0.0 and free_e == 0:
+            if valid and vol >= MIN_SOLID_VOLUME_MM3 and free_e == 0:
                 exported_solids.append({
                     "index": sol_idx,
                     "shape_type": "SOLID",
@@ -273,7 +273,7 @@ def partition_hybrid_shape(
             fcount = _count_unique_faces(sh)
             free_e = _count_free_edges(sh)
             promoted = _try_promote_closed_shell(sh) if free_e == 0 else None
-            if promoted is not None:
+            if promoted is not None and promoted[1] >= MIN_SOLID_VOLUME_MM3:
                 cand_solid, vol = promoted
                 exported_solids.append({
                     "index": len(exported_solids),
@@ -287,7 +287,12 @@ def partition_hybrid_shape(
                 })
                 solid_shapes.append(cand_solid)
             else:
-                reason = "unstitched_open_shell" if free_e > 0 else "invalid_closed_shell"
+                if free_e > 0:
+                    reason = "unstitched_open_shell"
+                elif promoted is not None:
+                    reason = "zero_volume_shell"
+                else:
+                    reason = "invalid_closed_shell"
                 quarantined_shells.append({
                     "index": len(quarantined_shells),
                     "shape_type": "SHELL",

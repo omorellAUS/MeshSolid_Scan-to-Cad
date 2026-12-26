@@ -345,3 +345,35 @@ def test_prev_free_edges_no_regression_guardrail():
     assert improved["regressed_or_stalled"] is False
     assert improved["delta"] == -29
     assert improved["early_exit_reason"] is None
+
+
+def test_zero_volume_closed_shell_is_quarantined_not_exported(tmp_path):
+    """A degenerate 2-face closed shell with volume == 0 must stay quarantined
+    (reason='zero_volume_shell') with silent_drops == 0 and no hybrid_solids.step written."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_Sewing
+    from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
+    from OCP.TopAbs import TopAbs_SHELL
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    f1 = BRepBuilderAPI_MakeFace(gp_Pln(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 0.0, 10.0, 0.0, 10.0).Face()
+    f2 = BRepBuilderAPI_MakeFace(gp_Pln(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 0.0, 10.0, 0.0, 10.0).Face().Reversed()
+    sew = BRepBuilderAPI_Sewing(1e-3)
+    sew.Add(f1)
+    sew.Add(f2)
+    sew.Perform()
+    sewed = sew.SewedShape()
+    exp = TopExp_Explorer(sewed, TopAbs_SHELL)
+    assert exp.More()
+    sh = TopoDS.Shell(exp.Current())
+
+    out_stem = tmp_path / "zero_vol"
+    res = hybrid_export(sh, out_stem=out_stem)
+    assert res["exported_solids_count"] == 0
+    assert res["quarantined_shells_count"] == 1
+    assert res["quarantined_shells"][0]["reason"] == "zero_volume_shell"
+    assert res["input_faces"] == res["exported_faces"] + res["quarantined_faces"]
+    assert res["silent_drops"] == 0
+    assert res["artifacts"]["hybrid_solids_step"] is None
+    assert not (tmp_path / "zero_vol.hybrid_solids.step").exists()
+    assert res["artifacts"]["quarantined_shells_step"] is not None
