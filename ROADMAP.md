@@ -1,89 +1,42 @@
 # MeshSolid Roadmap
 
-**Repository Baseline:** `main` @ `eb705a1` (`eb705a130c447234f89a04b5a1e933335b5513ed`)
-**Pinned Stable Release:** `2.0.9` @ `efc2176` (proprietary-licensed baseline)
-**License:** Oliver Ross Morell — Personal, Non-Commercial (proprietary)
+**Repository Baseline:** `main` @ `6bb229d` (`6bb229d2f0139b2284a2ced24863da4229328e75`)
+**Pinned Stable Releases:** `2.0.9` @ `efc2176` | `2.1.0` @ `6bb229d`
+**Licence:** Oliver Ross Morell — Personal, Non-Commercial (proprietary; zero GPL strings in package metadata)
+**Release Cadence:** 2–3% vertical-slice PRs; stop at `[GATE]` before every merge, tag, or release; `Params.crease_denoise = "off"` by default (raw-mesh deviation pinned).
 
 ---
 
-## Completed
+## Roadmap Matrix (`2.0.0` – `2.3.1`)
 
-### 2.0.9 — Licensing Scrub & Clean Baseline
-- **PR #42 (`efc2176`):** Migrated repository to the proprietary personal, non-commercial `LICENSE`; removed all `GPL-3.0-or-later` references across `README.md`, `package.xml`, and `freecad_addin/MeshSolid/package.xml`; updated `scripts/pack_install_zip.py` to bundle `LICENSE`.
-- **Repository Hygiene:** Purged all 12 historical GitHub releases and 20 legacy local/remote tags (`1.0.x`–`2.0.8` plus tag-only refs `1.0.7`–`1.3.0`).
-- **Published Baseline:** Rebuilt and published `MeshSolid 2.0.9` (`MeshSolid-2.0.9-windows.zip`, SHA-256 `0021b7e9024fff95f82182ec125514b1a44d5d796df87b404aaabac34174d17b`).
-
-### Stage 2 (2.1.0) — Core Pipeline Features (Merged into `main`)
-- **PR #43 (`36178e0`) — `hybrid_export` & R17/R18 Gating:**
-  - Added `meshsolid/hybrid_export.py` quarantine accounting (`input_faces == exported_faces + quarantined_faces`, `silent_drops == 0`), emitting `<stem>.hybrid_solids.step` and `<stem>.quarantined_shells.step` without touching failed primary `<stem>.step`.
-  - Added diagnostic/hybrid-only `evaluate_near_threshold_fillet_candidates()` (`sliver_count == 0`, `drop_reasons == ["below_keep_fraction"]`, `[0.45, keep_frac)`, `median_dist <= tol`) and `check_free_edge_regression()` (`109 -> 111` early exit).
-- **PR #44 (`2646bfa`) — Crease-Preserving Denoising:**
-  - Added `meshsolid/crease_denoise.py` locking vertices on sharp dihedral edges (`>= 25°`), open boundaries, non-manifold edges, unused vertices, and degenerate faces (`locked_vertex_max_drift_mm == 0.0`).
-  - Defaults to `Params.crease_denoise = "off"` (preserving raw-mesh deviation baselines); `"auto"` mode skips clean CAD tessellations.
-- **PR #45 (`cf6a6f5`) — Toolkit Action Contracts & Critique Retry:**
-  - Added typed, idempotent toolkit action contracts and bounded 1–2 pass critique-retry policy respecting `prev_free_edges` early exit.
-- **PR #46 (`960077d`) — Gear/Pinion Fidelity Gates & `_GridInterp2` Hardening:**
-  - Added `meshsolid/gear_gate.py` with separate tooth-flank (`rms <= 0.020`, `p95 <= 0.040`) and root-fillet (`rms <= 0.035`, `p95 <= 0.070`) acceptance gates; failures or missing zone data emit `recommended_action="handoff_parametric"` and `parametric_handoff` metadata.
-  - Hardened `_GridInterp2` in `meshsolid/impeller.py` with axis/shape/finite validation, isolated `NaN`/`Inf` nearest-finite fill, deterministic `(p, v)` clamping, and `from_npz` / `_load_grid_capture`.
+| Track / Version | Target Status | Rolled-In Scope & Deliverables | Exit Criteria / Verification |
+| --- | --- | --- | --- |
+| **Baseline (`2.0.0–2.0.9`)** | Locked | `2.0.0–2.0.3` reliability/gates/FuseProfile lineage; `2.0.9` proprietary-licensed baseline pinned at `efc2176` (`MeshSolid-2.0.9-windows.zip`, SHA-256 `0021b7e9024fff95f82182ec125514b1a44d5d796df87b404aaabac34174d17b`). | Tag/SHA integrity and `crease_denoise=off` baseline preserved. |
+| **`2.1.0` Release** | **Shipped (`6bb229d`)** | `MIN_SOLID_VOLUME_MM3 = 1e-3` sliver quarantine (`silent_drops == 0`), `accepted_ok` `triage_summary` guard (PR #57), `gear_gate` live (`PINION_A` flank `0.0334 mm` / root `0.0561 mm`), Stage 2 (`hybrid_export`, `crease_denoise`, `toolkit`, `critique_retry`, `gear_gate`) + Stage 3A–3E standalone solid-builder modules (`failure_taxonomy`, `bracket_builder`, `impeller_param_fit`, `gear_solid_builder`, `boolean_feature_stitcher`, `impeller_blade_sweep`). Artifact: `MeshSolid-2.1.0-windows.zip` (`707,707` bytes, SHA-256 `f859f7bd5c9981b65e1206f39c99f9edaed06ef4e45560934f846e05e09fa415`). | Confirm `ms_210_smoke` produces no `bracket.hybrid_solids.step`; audit any remaining Fusion Generic tab delta. |
+| **`2.1.1` Vanes, Surfaces & Trim** | **Next Up (~2–3% slice)** | Wire `impeller_param_fit.py` curvature-regularized B-spline fit into `meshsolid/impeller.py` (`STAGE3` vane ripples), G1/fillet nose-cone junction, `x2b1941` outer-rim TE trim parity with `STAGE3`, and curvature-ripple checks. | Closed solids with lower curvature ripples and zero `STAGE3` (`0.0502 mm`) / `x2b1941` (`0.0891 mm`) gate regressions. |
+| **`2.1.2` Metrology & Bracket Recovery** | **Queued (~2–3% slice)** | Retessellated `PINION_A` round-trip rebuild + cross-mesh metrology suite (scan vs. roundtrip STEP + topology/tooth-count parity), `LIGHT_BRACKET` Coons/Gordon boundary-patch fallback for `guarded_bspline_saddle` (Region 3), torus `keep_frac` hardening near `0.5` (Regions 17 & 18) with free-edge rollback guard, and two-pass filtered metrology / nose-profile / Hirth-teeth work. | Symmetric cross-mesh residuals (`PINION_A` flank `0.0334 mm` / root `0.0561 mm` non-regressing) and zero-sliver `LIGHT_BRACKET` fallback tests. |
+| **`2.2.0` Parametric Timeline & Core Audits** | Planned (3%+ post-reset) | Native editable Fusion sketches/features with rule-based fillets/chamfers, paired with explicit disposition of `2.0.4–2.0.6` items still needed (`segment.py`/`snap.py`/`build.py` fillet ladder, grooves/keyways/flats, Open3D multi-scan merging). | Feature-tree round-trip checks + explicit disposition of any skipped `2.0.x` modules. |
+| **`2.3.0` Overnight Batch Runs** | Planned (3%+ post-reset) | Batch panel with per-part settings, retry ladder, wake lock, and parallel jobs over `parts.csv` / `scoreboard.py` timing deltas. | Unattended multi-part run with bounded wall-clock vs. report overhead. |
+| **`2.3.1` Local API & AI Assist** | Planned (3%+ post-reset) | Localhost-only MCP server with token auth, build-plan submission, and local-LLM triage. | Auth-gated local calls with deterministic `manifest.json` / report outputs. |
 
 ---
 
-## Active Gate — Stage 2 Windows Verification
+## Cross-Cutting Tracks Rolled In
 
-Before tagging `2.1.0` or cutting Stage 3 feature PRs, execute the packaged Windows verification bundle (`meshsolid_main_960077d_stage2.zip` + `run_210_stage2_tests.bat`, non-destructive to the Fusion 360 add-in):
-
-- [ ] **`bracket` (`LIGHT_BRACKET.stl`):** Confirm `hybrid_export` (`silent_drops == 0`, `exported_faces + quarantined_faces == input_faces`, `.quarantined_shells.step` present without creating a failed `.step`), `R17`/`R18` `near_threshold_candidates`, and `R3` `guarded_bspline_saddle`.
-- [ ] **`stage3` (`STAGE3.stl`):** Confirm `ok` status and record raw-mesh `rms`/`p95` baseline.
-- [ ] **`x2b1941` (`x2b1941.stl`):** Confirm `ok` status and record raw-mesh `rms`/`p95` baseline.
-- [ ] **`pinion_a` (`PINION_A.stl`):** Confirm `gear_gate` telemetry and `sign_off_deviation.recommended_action == "handoff_parametric"` in `pinion_a.manifest.json`.
-- [ ] **Raw-mesh deviation rule:** Confirm `crease_denoise` stays `"off"` on default runs so final deviation is pinned against the raw input mesh.
-- [ ] **Timing reconciliation:** Capture `wall_elapsed_s`, `report_seconds`, and `wall_minus_report_s` in `<case>.timing.json` and `summary.txt`.
+- **Front-end geometry router:** Keep the pre-check in front of builders so simple prismatic parts can route to fast script generation while freeform, worn, or multi-feature scans stay on MeshSolid with manual override.
+- **Metrology refinement loop:** Carry forward operator zone tagging (`trust`, `ignore`, `fix`) with add/remove-material passes and before/after report deltas once `2.1.x` stabilizes.
+- **Module-contract audit (`meshsolid/`):** Treat `meshio.py`, `segment.py`, `fit.py`, `snap.py`, `build.py`, `deviation.py`, `pipeline.py`, and `synthetic.py` as named contracts so refactors never quietly drop hole-fill limits, snap-revert guards, or `UnifySameDomain` checks.
+- **Later / non-blocking:** Curvature-aligned quad remeshing where meshes remain the target, curved-skin freeform backlog, and optional external drawing generation.
+- **Permanent scope boundaries:** Non-mechanical / architectural / residential extension / freeform meshes, mating fits, and un-scanned threads remain permanently outside the analytic B-Rep solver path.
 
 ---
 
-## Stage 3 — Critical Engineering Rebuild Fixes (Required)
+## Concrete Build-Out Steps From Here
 
-### Stage 3A — Bracket Builder (Clean CAD-to-STL & Prismatic Parts)
-*Problem:* Noise-free CAD bodies converted to STL still fail to rebuild due to lossy BREP-to-facet collapse, fitted-normal skew (`0.01°–0.1°`) causing OCC boolean slivers, and premature fillet failures aborting the whole solid.
-
-- [x] **3A.1 — Clean CAD-to-STL Fixture Lane & Failure Taxonomy (PR #49, `c4809d0`)**
-  - Add a dedicated clean-STL fixture category (`LIGHT_BRACKET`, L-bracket, gusseted plate, clevis/lug) separate from noisy raw scans.
-  - Emit exact failure-stage taxonomy in `report` / `manifest.json`: `segmentation`, `primitive_fit`, `sketch_loop_closure`, `boolean_cut`, or `fillet_stitch` (distinguishing topology failure from fidelity drift).
-- [x] **3A.2 — Primitive Clustering & Exact Snapping (PR #50, `df42150`)**
-  - Cluster near-coplanar faces into exact datum planes; extract cylindrical hole/boss axes and radii with outlier rejection.
-  - Snap near-parallel/orthogonal normals and co-axial centers prior to building solids to eliminate sliver faces from minor tessellation/fitting skew.
-- [x] **3A.3 — Deterministic Feature Order & Deferred Fillet Fallback (PR #50, `df42150`)**
-  - Enforce rebuild order: base datum/primary extrusion → ribs/gussets → through-holes/counterbores → **fillets last**.
-  - When a fillet or saddle fails OCC intersection, retain the valid closed base solid (`TopAbs_SOLID`, `BRepCheck_Analyzer`, `free_edges == 0`) and route only the failed fillet region into `hybrid_export` / quarantine with `silent_drops == 0`.
-
-### Stage 3B — Impeller Surface-Fitting Parameterization Rebuild (`STAGE3` & Multi-Scan)
-*Problem:* Washboard ripples on Stage 3 vanes and rough/pinched inducer leading-edge fillets near the nose cone recur across multiple distinct impeller scans—confirming a surface-fitting parameterization defect rather than one-off scan noise.
-
-- [x] **3B.1 — Decouple Hub, Nose-Cone & Root Fillet (PR #51, `acb7be4`)**
-  - Reconstruct axisymmetric hub and shroud meridians (revolution profile) first; split the nose-cone pole and root fillet out of the blade surface fit, then trim/intersect blades cleanly.
-  - Exit gate: axial cross-sections at the nose-cone junction show no cusps, pole spikes, or pinched transitions before blade intersection.
-- [x] **3B.2 — Shared `(u, v)` Blade Parameterization (PR #51, `acb7be4`)**
-  - Normalize chordwise (`u`, leading edge → trailing edge) and spanwise (`v`, hub → shroud) coordinates across all blades using a shared camber/meanline frame before solving control points.
-  - Exit gate: adjacent passages show aligned, kink-free iso-curves with no out-of-phase ripples.
-- [x] **3B.3 — Curvature Regularization & Knot Discipline (PR #51, `acb7be4`)**
-  - Lower initial spline degree/span count and add second-derivative (curvature/fairing) regularization plus C1/G1 tangency constraints at root-fillet boundaries instead of over-fitting high-frequency knots.
-  - Exit gate: curvature combs along mid-span and root-fillet sections show monotonic arcs without sign reversals across multiple impeller scans.
-- [x] **3B.4 — Zone-Split Verification & Parametric Handoff (PR #51, `acb7be4`)**
-  - Keep `_GridInterp2` finite-fill/clamping active on gridded capture inputs.
-  - Evaluate rebuilt blades against the **raw input mesh** using separate zone limits (blade flank vs. leading-edge/root fillet); route unrecoverable zones straight to `handoff_parametric` rather than adding smoothing passes.
-
-### Stage 3C–3E — Solid Builders & Boolean Stitcher (Merged into `main`)
-- [x] **3C — Parametric Gear Solid Builder (PR #53, `0cc4c24`):** Added `meshsolid/gear_solid_builder.py` for closed involute spur/helical `TopAbs_SOLID` bodies with root-fillet transitions, bore/keyway cuts, `from_parametric_handoff`, and `hybrid_export` quarantine fallback (`silent_drops == 0`).
-- [x] **3D — Deterministic Boolean Feature Stitcher (PR #54, `85dd31f`):** Added `meshsolid/boolean_feature_stitcher.py` enforcing canonical feature order (`base -> pads/bosses/ribs -> bores/keyways -> chamfers/fillets`), bounded fuzzy retry (`0.0 -> 1e-4 -> 1e-3`), localized quarantine rollback, and `parametric_handoff` preservation.
-- [x] **3E — Swept Multi-Passage Impeller Blade Solid Builder (PR #55, `eb705a1`):** Added `meshsolid/impeller_blade_sweep.py` fusing ruled-cap `_slab_from_grids` multi-passage blades onto revolved hub/shroud solids via `boolean_feature_stitcher` with localized `hybrid_export` quarantine rollback (`silent_drops == 0`).
-
----
-
-## Release Sync & Tagging (`2.1.0` Close-Out)
-
-- [x] **PR `chore/2.1.0-release-prep` (PR #47, `870f5a6`):** Synced `ROADMAP.md` and `CHANGELOG.md`; bumped version metadata to `2.1.0` across `meshsolid/__init__.py`, `package.xml`, `freecad_addin/MeshSolid/package.xml`, `fusion_addin/MeshSolid/MeshSolid.manifest`, `fusion_addin/MeshSolid/mslib/ui_options.py`, `INSTALL_MeshSolid.bat`, and `README.md`.
-- [x] **License & Packaging Audit (PR #47 dry-run):** Verified `scripts/pack_install_zip.py` bundles `LICENSE` with zero `GPL` strings in either `package.xml` (`MeshSolid-2.1.0-windows.zip` dry-run `testzip=None`).
-- [ ] **Final Tag Gate:** Only tag `2.1.0` and publish the GitHub Release after the Windows verification bundle passes and any Stage 3A/3B blocker fixes are merged.
+1. **Close `ms_210_smoke` & `2.0.4–2.0.6` inventory:** Confirm `bracket.hybrid_solids.step` is gone on `2.1.0` (`6bb229d`) and record which fillet-ladder, turned-feature, and scan-merging hooks already exist in `meshsolid/`.
+2. **Cut the `2.1.1` slice (Vanes, Surface Network & Trim):** Wire `impeller_param_fit.py` curvature regularization, nose-cone G1/fillet blending, and `x2b1941` outer-rim trailing-edge trim parity into `meshsolid/impeller.py`; hold at `[GATE]`.
+3. **Stand up the `2.1.2` slice (Metrology Harness & Bracket Recovery):** Lock `PINION_A` scan/roundtrip/cross-mesh fixtures alongside the `LIGHT_BRACKET` Region 3 boundary-patch fallback and `R17`/`R18` rollback guard; hold at `[GATE]`.
+4. **Roll out `2.2.0` – `2.3.1` post-reset:** Execute in gated 3%+ slices with budget pacing and zero weakened assertions.
 
 ---
 
