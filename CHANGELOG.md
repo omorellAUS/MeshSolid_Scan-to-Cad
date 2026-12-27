@@ -1,3 +1,18 @@
+# MeshSolid 2.1.1
+
+Revolve shoulder-chain and axis end-cap fix, plus the impeller surface slice already on main after 2.1.0.
+
+- PR #60 (`7b92726`, merge `c1850bc`): `revolve_profile` bridges short gear-to-flange shoulder spans, detects CAD end caps over the axis, and keeps major shafts that a distant join had reversed. Live Windows PINION_B (`params.crease_denoise = "off"`): solid volume 196,752.61 mm³ against mesh 196,645.01 mm³ (+0.055%), axial span 277.6641 mm unchanged, `axis_caps_synthesised = 1`, `preserved_flip_count = 0`, `valid_solid = true`, `brepcheck_valid = true`. Gear gate `mid_flank.rms = 0.0134 mm`, `root.rms = 0.0178 mm`.
+- PR #59 (`4c5cdce`): regularized impeller blade fit, nose-cone fillet blend, and outer-rim trailing-edge trim wired into `meshsolid/impeller.py`.
+- `hybrid_export` zero-volume shell promotion guard and quarantine accounting (`input_faces == exported_faces + quarantined_faces`, `silent_drops == 0`) are unchanged from 2.1.0 (PR #57, `6bb229d`). They are not new in 2.1.1.
+- PR #61 (impeller drift cap and STAGE1 hub guard) is not included.
+- `Params.crease_denoise` default remains `"off"`.
+
+### Shipped files
+
+- `meshsolid/revolve.py`
+- `meshsolid/impeller.py`
+
 # MeshSolid 2.1.0
 
 Stage 2 hybrid export, crease-preserving denoising, toolkit actions, and gear/pinion gating on 2.0.9. Not a release. Tag `2.1.0` and the GitHub Release stay uncreated until live Windows verification.
