@@ -1152,20 +1152,69 @@ def _hub_revolve_failure(prof, ex):
                          f"hub_revolve profile construction failed ({ctx}): {type(ex).__name__}: {ex}")
 
 
+# Diagnostics of the last _revolve_profile call (degenerate curve edges skipped / bridged).
+_LAST_REVOLVE_PROFILE: dict = {}
+
+
 def _revolve_profile(F, edges2d):
     """edges2d: list of ('line', (r,z), (r,z)) or ('curve', array (n,2) r,z) forming a closed loop in the
-    meridional half plane theta = 0; revolved 360 deg about the frame axis."""
+    meridional half plane theta = 0; revolved 360 deg about the frame axis.
+
+    Degenerate curve edges (fewer than 2 distinct points after the 1e-7 mm dedupe) are skipped and any
+    gap they leave between neighbouring edges is bridged with a straight segment; a curve edge with
+    exactly 2 distinct points falls back to a straight segment if the B-spline fit fails.  Profiles
+    without degenerate curve edges are built exactly as before.  What was skipped / bridged is recorded
+    in _LAST_REVOLVE_PROFILE."""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeWire, BRepBuilderAPI_MakeFace
     from OCP.BRepPrimAPI import BRepPrimAPI_MakeRevol
     from OCP.gp import gp_Ax1, gp_Dir
     w = BRepBuilderAPI_MakeWire()
-    for e in edges2d:
+    # (occ edge, start xyz, end xyz) of every profile edge that is kept
+    kept = []
+    skipped = []        # indices of degenerate curve edges (< 2 distinct points)
+    line_fallback = []  # indices of 2-point curve edges whose B-spline failed -> straight line
+    for idx, e in enumerate(edges2d):
         if e[0] == "line":
             a, b = (F.world(e[1][0], 0.0, e[1][1]), F.world(e[2][0], 0.0, e[2][1]))
-            w.Add(_seg(a, b))
-        else:
-            Q = np.array([F.world(r, 0.0, z) for r, z in e[1]])
-            w.Add(_edge_poly(Q))
+            kept.append((_seg(a, b), np.asarray(a, float).reshape(3), np.asarray(b, float).reshape(3)))
+            continue
+        Q = np.array([F.world(r, 0.0, z) for r, z in e[1]], float).reshape(-1, 3)
+        D = _dedupe_profile_points(Q)
+        if len(D) < 2:
+            # STAGE1: a curve edge whose points all collapse within 1e-7 mm has zero length; skip it
+            # instead of aborting hub_revolve with BSplineProfileError (bridged below if a gap remains)
+            skipped.append(idx)
+            continue
+        if len(D) == 2:
+            try:
+                edge = _edge_poly(D)
+            except BSplineProfileError:
+                edge = _seg(D[0], D[1])
+                line_fallback.append(idx)
+            kept.append((edge, D[0], D[-1]))
+            continue
+        kept.append((_edge_poly(Q), D[0], D[-1]))
+    bridges = 0
+    if skipped:
+        if len(kept) < 3:
+            raise BSplineProfileError(
+                f"profile has {len(kept)} usable edges after skipping {len(skipped)} degenerate curve edge(s)")
+        n_kept = len(kept)
+        for i, (edge, _s, end) in enumerate(kept):
+            w.Add(edge)
+            nxt = kept[(i + 1) % n_kept][1]
+            if float(np.linalg.norm(np.asarray(end, float) - np.asarray(nxt, float))) > _BSPLINE_POINT_TOL:
+                w.Add(_seg(end, nxt))
+                bridges += 1
+    else:
+        for edge, _s, _e in kept:
+            w.Add(edge)
+    _LAST_REVOLVE_PROFILE.clear()
+    _LAST_REVOLVE_PROFILE.update({
+        "skipped_degenerate_curve_edges": list(skipped),
+        "line_fallback_curve_edges": list(line_fallback),
+        "bridge_segments": int(bridges),
+    })
     if not w.IsDone():
         raise RuntimeError("profile wire not closed")
     f = BRepBuilderAPI_MakeFace(w.Wire(), True)
@@ -1209,6 +1258,12 @@ def _tip_continuation(fn, P, V, vh=0.9, w=0.1, sigma=2.0):
     hi = V > vh
     out = np.where(hi, a[:, None] + sl[:, None] * (V - vh), out)
     return out.ravel()
+
+
+# Hard ceiling (mm) on how far curvature regularization may move any blade side grid node.  STAGE3
+# (budget 0.1196 mm) stays below it; a loose budget on rough scans (x2b1941: 20 * surf_tol = 1.2662 mm)
+# is capped here and a fit that moves any node further rolls back to the raw grid.
+_BLADE_REG_MAX_DRIFT_CAP_MM = 0.25
 
 
 def _regularize_blade_side_grid(
@@ -1277,10 +1332,16 @@ def _regularize_blade_side_grid(
         rms_d2u_after_sq += float(rma) ** 2
 
     fit_rms_mm = float(np.sqrt(np.mean(np.sum((G_reg - G_arr) ** 2, axis=-1))))
+    measured_max_drift_mm = float(np.max(np.linalg.norm(G_reg - G_arr, axis=-1))) if G_reg.size else 0.0
+    drift_limit_mm = _BLADE_REG_MAX_DRIFT_CAP_MM
+    if max_drift_mm is not None:
+        drift_limit_mm = min(float(max_drift_mm), _BLADE_REG_MAX_DRIFT_CAP_MM)
     diag = {
         "regularized": True,
         "reason": "ok",
         "smoothing_applied": False,
+        "max_drift_mm": round(measured_max_drift_mm, 6),
+        "max_drift_limit_mm": round(drift_limit_mm, 6),
         "n_ctrl_u": cu,
         "n_ctrl_v": cv,
         "lambda_u": float(lambda_u),
@@ -1297,7 +1358,11 @@ def _regularize_blade_side_grid(
         diag["regularized"] = False
         diag["reason"] = "regularization_introduced_fold"
         return G_arr.copy(), diag
-    if max_drift_mm is not None and fit_rms_mm > float(max_drift_mm):
+    if measured_max_drift_mm > _BLADE_REG_MAX_DRIFT_CAP_MM:
+        diag["regularized"] = False
+        diag["reason"] = "max_drift_exceeded"
+        return G_arr.copy(), diag
+    if max_drift_mm is not None and fit_rms_mm > min(float(max_drift_mm), _BLADE_REG_MAX_DRIFT_CAP_MM):
         diag["regularized"] = False
         diag["reason"] = "fit_rms_exceeded_max_drift"
         return G_arr.copy(), diag
@@ -1346,7 +1411,7 @@ def blade_slab(spec: Spec, pr=(-0.05, 1.05), vr=(-0.15, 1.10), n=(61, 31), le_rh
     for sg, off in ((1, tp), (-1, tm)):
         grids[sg] = F.world(R, thc + off, Z).reshape(n[0], n[1], 3)
     if regularize and not (le_rho and le_apply):
-        max_drift = max(0.04, 20.0 * float(surf_tol))
+        max_drift = min(max(0.04, 20.0 * float(surf_tol)), _BLADE_REG_MAX_DRIFT_CAP_MM)
         raw_p, raw_m = grids[1].copy(), grids[-1].copy()
         g_p, diag_p = _regularize_blade_side_grid(raw_p, max_drift_mm=max_drift)
         g_m, diag_m = _regularize_blade_side_grid(raw_m, max_drift_mm=max_drift)
@@ -1376,6 +1441,9 @@ def blade_slab(spec: Spec, pr=(-0.05, 1.05), vr=(-0.15, 1.10), n=(61, 31), le_rh
                 "regularized": applied,
                 "smoothing_applied": False,
                 "max_drift_mm": round(max_drift, 6),
+                "max_drift_limit_mm": round(max_drift, 6),
+                "measured_max_drift_mm": round(max(float(diag_p.get("max_drift_mm", 0.0)),
+                                                  float(diag_m.get("max_drift_mm", 0.0))), 6),
                 "t_min_mm": round(float(t_min), 6),
                 "thickness_clamped_nodes": int(thin.sum()),
                 "fit_rms_mm": round(max(diag_p["fit_rms_mm"], diag_m["fit_rms_mm"]), 6),
