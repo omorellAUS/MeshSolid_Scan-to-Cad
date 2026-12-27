@@ -171,3 +171,147 @@ def test_end_to_end_impeller_build_populates_211_telemetry_and_keeps_crease_deno
     assert "applied" in info["nose_cone_fillet"]
     assert isinstance(info.get("te_trim"), dict)
     assert info["te_trim"]["r_outer"] == pytest.approx(40.0, abs=1e-3)
+
+
+# ------------------------------------------------------------------ 2.1.2 drift cap + hub_revolve guard
+def _rippled_blade_grid(amp_mm: float):
+    """Smooth cambered blade side grid (61, 31, 3) with a chordwise washboard ripple of amp_mm."""
+    nu, nv = 61, 31
+    u = np.linspace(0.0, 1.0, nu)
+    v = np.linspace(0.0, 1.0, nv)
+    U, V = np.meshgrid(u, v, indexing="ij")
+    r_smooth = 12.0 + 28.0 * U
+    z_smooth = 20.0 - 16.0 * U + 6.0 * V
+    th_smooth = 0.25 * U**2 + 0.05 * V
+    ripple_mm = amp_mm * np.sin(2.0 * np.pi * 7.0 * U) * (0.4 + 0.6 * np.sin(np.pi * V))
+    th = th_smooth + ripple_mm / r_smooth
+    return np.stack([r_smooth * np.cos(th), r_smooth * np.sin(th), z_smooth], axis=-1)
+
+
+def test_blade_regularization_small_drift_like_stage3_is_kept():
+    """A rippled grid whose fit moves nodes by <= 0.15 mm (STAGE3 scale, budget 0.1196 mm) is still
+    regularized: reversals drop and no smoothing pass is applied."""
+    assert I._BLADE_REG_MAX_DRIFT_CAP_MM == 0.25
+    G = _rippled_blade_grid(0.14)
+    out, diag = I._regularize_blade_side_grid(G, max_drift_mm=0.119598)
+    measured = float(np.max(np.linalg.norm(out - G, axis=-1)))
+    assert diag["regularized"] is True, diag
+    assert diag["reason"] == "ok"
+    assert diag["smoothing_applied"] is False
+    assert 0.0 < measured <= 0.15, measured
+    assert diag["max_drift_mm"] == pytest.approx(measured, abs=1e-6)
+    assert diag["curvature_sign_reversals_after"] < diag["curvature_sign_reversals_before"]
+    assert not np.array_equal(out, G)
+
+
+def test_blade_regularization_large_drift_like_x2b1941_rolls_back_to_raw_grid():
+    """With the loose x2b1941 budget (1.266217 mm) a fit that moves a node by > 0.25 mm rolls back to
+    the exact raw grid and reports the measured drift and the 0.25 mm ceiling."""
+    G = _rippled_blade_grid(1.3)
+    out, diag = I._regularize_blade_side_grid(G, max_drift_mm=1.266217)
+    # the loose x2b1941 RMS budget alone would have accepted this fit
+    assert diag["fit_rms_mm"] < 1.266217
+    assert diag["regularized"] is False
+    assert diag["smoothing_applied"] is False
+    assert diag["reason"] == "max_drift_exceeded"
+    assert diag["max_drift_mm"] > 0.25
+    assert diag["max_drift_limit_mm"] == pytest.approx(0.25)
+    assert np.array_equal(out, G)
+    # the capped call-site budget (min(1.266217, 0.25)) rolls back the same way
+    out2, diag2 = I._regularize_blade_side_grid(G, max_drift_mm=min(1.266217, I._BLADE_REG_MAX_DRIFT_CAP_MM))
+    assert diag2["regularized"] is False and diag2["reason"] == "max_drift_exceeded"
+    assert np.array_equal(out2, G)
+
+
+def _hub_profile_with_degenerate_curve():
+    """Closed meridional hub profile (r, z) with 7 edges and 2 curve edges, like STAGE1's floor profile;
+    curve edge index 4 has collapsed to points within 1e-7 mm of each other."""
+    hub = np.c_[np.linspace(20.0, 10.0, 300), np.linspace(2.0, 14.0, 300)]
+    collapsed = np.repeat(np.array([[10.0, 18.0]]), 200, axis=0)
+    collapsed[50] += 5e-8
+    collapsed[120, 1] -= 3e-8
+    return [
+        ("line", (4.0, 0.0), (20.0, 0.0)),
+        ("line", (20.0, 0.0), (20.0, 2.0)),
+        ("curve", hub),
+        ("line", (10.0, 14.0), (10.0, 18.0)),
+        ("curve", collapsed),
+        ("line", (10.0, 18.0), (4.0, 18.0)),
+        ("line", (4.0, 18.0), (4.0, 0.0)),
+    ]
+
+
+def test_hub_revolve_skips_degenerate_curve_edge_and_builds_closed_solid():
+    """STAGE1: a hub profile curve edge collapsed within 1e-7 mm is skipped (gap bridged) and the
+    revolved hub is a valid closed solid instead of BSplineProfileError; direct _bspline_curve with
+    < 2 distinct points still raises BSplineProfileError."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+
+    sp = _make_synthetic_spec()
+    prof = _hub_profile_with_degenerate_curve()
+    assert len(prof) == 7 and sum(e[0] == "curve" for e in prof) == 2
+    Q = np.array([sp.frame.world(r, 0.0, z) for r, z in prof[4][1]])
+    assert len(I._dedupe_profile_points(Q)) < 2
+    with pytest.raises(I.BSplineProfileError, match="fewer than 2 distinct points"):
+        I._bspline_curve(Q)
+
+    solid = I._revolve_profile(sp.frame, prof)
+    assert solid is not None and not solid.IsNull()
+    assert bool(BRepCheck_Analyzer(solid).IsValid()) is True
+    assert _count_free_edges(solid) == 0
+    assert assess_shape(solid)["valid_solid"] is True
+    assert I._LAST_REVOLVE_PROFILE["skipped_degenerate_curve_edges"] == [4]
+
+    # the same profile without the collapsed edge (lines already meet) gives the same solid volume
+    ref = [e for i, e in enumerate(prof) if i != 4]
+    ref_solid = I._revolve_profile(sp.frame, ref)
+    assert I._LAST_REVOLVE_PROFILE["skipped_degenerate_curve_edges"] == []
+    from meshsolid import occ_util as U
+    assert U.volume(solid) == pytest.approx(U.volume(ref_solid), rel=1e-6)
+
+
+def test_hub_revolve_bridges_gap_left_by_degenerate_curve_edge():
+    """A collapsed curve edge sitting between two edges that do not meet is replaced by a straight
+    bridge so the wire still closes."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+
+    sp = _make_synthetic_spec()
+    collapsed = np.repeat(np.array([[15.0, 12.0]]), 40, axis=0)
+    prof = [
+        ("line", (4.0, 0.0), (20.0, 0.0)),
+        ("line", (20.0, 0.0), (20.0, 12.0)),
+        ("curve", collapsed),
+        ("line", (10.0, 12.0), (4.0, 12.0)),
+        ("line", (4.0, 12.0), (4.0, 0.0)),
+    ]
+    solid = I._revolve_profile(sp.frame, prof)
+    assert bool(BRepCheck_Analyzer(solid).IsValid()) is True
+    assert _count_free_edges(solid) == 0
+    assert I._LAST_REVOLVE_PROFILE["skipped_degenerate_curve_edges"] == [2]
+    assert I._LAST_REVOLVE_PROFILE["bridge_segments"] == 1
+
+
+def test_revolve_profile_two_point_curve_falls_back_to_line_when_bspline_fails(monkeypatch):
+    """A curve edge with exactly 2 distinct points becomes a straight segment if the B-spline fails."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+
+    sp = _make_synthetic_spec()
+    real = I._edge_poly
+
+    def fail_two_point(P3):
+        if len(I._dedupe_profile_points(P3)) == 2:
+            raise I.BSplineProfileError("BSpline curve construction failed: simulated 2-point failure")
+        return real(P3)
+
+    monkeypatch.setattr(I, "_edge_poly", fail_two_point)
+    prof = [
+        ("line", (4.0, 0.0), (20.0, 0.0)),
+        ("line", (20.0, 0.0), (20.0, 12.0)),
+        ("curve", np.array([[20.0, 12.0], [10.0, 12.0]])),
+        ("line", (10.0, 12.0), (4.0, 12.0)),
+        ("line", (4.0, 12.0), (4.0, 0.0)),
+    ]
+    solid = I._revolve_profile(sp.frame, prof)
+    assert bool(BRepCheck_Analyzer(solid).IsValid()) is True
+    assert _count_free_edges(solid) == 0
+    assert I._LAST_REVOLVE_PROFILE["line_fallback_curve_edges"] == [2]
