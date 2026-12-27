@@ -582,6 +582,136 @@ def _feature_area_credit(regions, coaxial_ids, tot, flat_frac_cap=0.25):
     return cut_area, flat_area, flat_credit, tot_adj
 
 
+def _triangle_encloses_origin(tri2, eps=1e-6):
+    """True when the 2D triangle tri2 (3, 2) contains (0, 0), allowing a tiny barycentric slack eps.
+    A degenerate (zero-area) triangle never encloses the origin."""
+    a, b, c = (np.asarray(v, float) for v in tri2)
+
+    def cross(u_, v_):
+        return float(u_[0] * v_[1] - u_[1] * v_[0])
+    den = cross(b - a, c - a)
+    scale = max(float(np.linalg.norm(b - a)), float(np.linalg.norm(c - a)), float(np.linalg.norm(c - b)), 1e-12)
+    if abs(den) <= 1e-12 * scale * scale:
+        return False
+    # origin = a + s (b - a) + t (c - a)
+    s_ = cross(-a, c - a) / den
+    t_ = cross(b - a, -a) / den
+    return s_ >= -eps and t_ >= -eps and (s_ + t_) <= 1.0 + eps
+
+
+def _end_covers_axis(V, Fc, a0, u, e1, e2, zlo, zhi, end, endlen, near=None, eps=1e-6):
+    """Does the end of the part (end="lo": z < zlo + endlen, end="hi": z > zhi - endlen) close over the
+    axis r = 0?  True when a vertex in that end slab lies near the axis (r < 0.25 Rm, the original test),
+    OR when a triangle whose three vertices all lie in that end slab genuinely encloses the axis in the
+    plane perpendicular to u.  A CAD-tessellated flat circular end cap has every vertex on its outer
+    circle (r > 0.25 Rm) yet its triangles span r = 0, so the vertex test alone misses it.  A
+    perimeter-only end ring of a hollow bore has all its triangles at r >= r_bore > 0, which do not
+    enclose (0, 0), so it stays False.  Returns (covered, covering_face_indices)."""
+    V = np.asarray(V, float); Fc = np.asarray(Fc)
+    a0 = np.asarray(a0, float); u = np.asarray(u, float)
+    P = V - a0
+    zz = P @ u
+    if end == "lo":
+        in_slab = zz < zlo + endlen
+    elif end == "hi":
+        in_slab = zz > zhi - endlen
+    else:
+        raise ValueError(f"end must be 'lo' or 'hi', got {end!r}")
+    if near is not None and bool(np.asarray(near)[in_slab].any()):
+        return True, np.zeros(0, dtype=int)
+    if len(Fc) == 0:
+        return False, np.zeros(0, dtype=int)
+    cand = np.where(np.all(in_slab[Fc], axis=1))[0]
+    if len(cand) == 0:
+        return False, np.zeros(0, dtype=int)
+    x = P @ np.asarray(e1, float)
+    y = P @ np.asarray(e2, float)
+    hit = []
+    for fi in cand:
+        tri = np.c_[x[Fc[fi]], y[Fc[fi]]]
+        if _triangle_encloses_origin(tri, eps):
+            hit.append(int(fi))
+    return bool(hit), np.asarray(hit, dtype=int)
+
+
+def _horizontal_segment_near(segs, z_end, lim):
+    """An existing (near-)horizontal line segment, e.g. a fitted end-cap plane, within lim of z_end."""
+    for s in segs:
+        c = s["curve"]
+        if c[0] != "line" or abs(float(c[2][1])) > 0.1:
+            continue
+        if str(s.get("region", "")).startswith("axis"):
+            continue
+        if min(abs(float(s["E0"][1]) - z_end), abs(float(s["E1"][1]) - z_end)) > lim:
+            continue
+        # a CAD end-cap plane whose vertices all sit on its outer circle collapses to a zero-length
+        # segment at that radius (later dropped as shorter than 2 tol): it is not a usable cap
+        if abs(float(s["E1"][0]) - float(s["E0"][0])) <= lim:
+            continue
+        return True
+    return False
+
+
+def _axis_cap_segment(name, r_end, z_end):
+    p0 = np.array([float(r_end), float(z_end)])
+    p1 = np.array([0.0, float(z_end)])
+    return {"region": name, "curve": ("line", p0.copy(), np.array([-1.0, 0.0])), "t0": 0.0,
+            "t1": float(r_end), "n": 1, "E0": p0, "E1": p1, "tm": 0.5 * float(r_end), "fixed": True}
+
+
+def _is_major_coaxial_shaft(s, tol):
+    """A non-fixed straight profile segment running along the axis (|dz| > 0.99) whose axial span is
+    longer than max(5 mm, 20 tol): a real shaft cylinder, not a sliver."""
+    c = s["curve"]
+    if c[0] != "line" or s.get("fixed"):
+        return False
+    if abs(float(c[2][1])) <= 0.99:
+        return False
+    span = abs(float(s["E1"][1]) - float(s["E0"][1]))
+    return span > max(5.0, 20 * tol)
+
+
+def _connector(pa, pb):
+    pa = np.asarray(pa, float).copy(); pb = np.asarray(pb, float).copy()
+    d = pb - pa
+    L = float(np.linalg.norm(d))
+    return [pa, pb], ("line", pa.copy(), d / L if L > 1e-12 else np.array([1.0, 0.0]))
+
+
+def _clamp_joins_to_data_ends(chain, joins, k):
+    """Undo a reversal caused by the joins: make segment k of the chain enter at its own data start E0
+    and leave at its own data end E1, connecting the neighbours with direct connector lines, so the
+    neighbours keep their own join vertices."""
+    s = chain[k]
+    E0 = np.asarray(s["E0"], float).copy()
+    E1 = np.asarray(s["E1"], float).copy()
+    n = len(chain)
+    # entry join: previous segment -> s
+    pts, conn = joins[k - 1]
+    pts = [np.asarray(p, float).copy() for p in pts]
+    if len(pts) == 1:
+        if float(np.linalg.norm(pts[0] - E0)) > 1e-12:
+            joins[k - 1] = _connector(pts[0], E0)
+    else:
+        pts[-1] = E0
+        joins[k - 1] = (pts, conn if conn is not None else _connector(pts[0], E0)[1])
+    # exit join: s -> next segment
+    pts, conn = joins[k]
+    pts = [np.asarray(p, float).copy() for p in pts]
+    if len(pts) == 1:
+        if float(np.linalg.norm(pts[0] - E1)) > 1e-12:
+            joins[k] = _connector(E1, pts[0])
+    else:
+        pts[0] = E1
+        joins[k] = (pts, conn if conn is not None else _connector(E1, pts[-1])[1])
+    vin = joins[k - 1][0][-1]
+    vout = joins[k][0][0]
+    c = s["curve"]
+    ti = float(_param(c, vin[None])[0]); to = float(_param(c, vout[None])[0])
+    dirn = np.sign(s["t1"] - s["t0"]) or 1.0
+    return bool((to - ti) * dirn > 0)
+
+
 def build_revolve(mesh, regions, labels, tol, min_frac=0.85, gear=None, screw=None):
     """gear: optional (GearSpec, build-params dict) from gear.analyse.  The toothed zone then enters the
     profile as its blank (end planes, tip chamfer cones, tip cylinder), scan regions inside it are not
@@ -730,15 +860,39 @@ def build_revolve(mesh, regions, labels, tol, min_frac=0.85, gear=None, screw=No
     Rm = float(rr_.max()); zlo, zhi = float(zz_.min()), float(zz_.max())
     endlen = 0.02 * (zhi - zlo)
     near = rr_ < 0.25 * Rm
-    if near[zz_ < zlo + endlen].any() and near[zz_ > zhi - endlen].any() and not _has_through_bore(curves, regions, V, Fc, a0, u, zlo, zhi):
+    e2 = np.cross(u, e1)
+    # each end counts as closed on the axis when a near-axis vertex is there OR an end-slab triangle
+    # genuinely encloses r = 0 (CAD-tessellated flat caps carry vertices only on the outer circle)
+    lo_cov, lo_faces = _end_covers_axis(V, Fc, a0, u, e1, e2, zlo, zhi, "lo", endlen, near=near)
+    hi_cov, hi_faces = _end_covers_axis(V, Fc, a0, u, e1, e2, zlo, zhi, "hi", endlen, near=near)
+    axis_caps_synthesised = 0
+    if lo_cov and hi_cov and not _has_through_bore(curves, regions, V, Fc, a0, u, zlo, zhi):
         p_, q_ = np.array([0.0, zlo]), np.array([0.0, zhi])
         segs.append({"region": "axis", "curve": ("line", p_, np.array([0.0, 1.0])), "t0": zlo, "t1": zhi, "n": 1,
                      "E0": p_, "E1": q_, "tm": 0.5 * (zlo + zhi), "fixed": True})
+        cap_lim = max(0.5, 4 * tol)
+        for end_name, z_end, cov_faces, slab in (
+                ("axis:cap_lo", zlo, lo_faces, zz_ < zlo + endlen),
+                ("axis:cap_hi", zhi, hi_faces, zz_ > zhi - endlen)):
+            # only ends closed by axis-covering triangles (the perimeter-only CAD cap case) get a
+            # synthesised flat cap, and only when no end-plane segment is already there
+            if len(cov_faces) == 0 or _horizontal_segment_near(segs, z_end, cap_lim):
+                continue
+            r_cap = rr_[np.unique(Fc[cov_faces])]
+            if len(r_cap) == 0:
+                r_cap = rr_[slab]
+            r_end = float(np.percentile(r_cap, 95)) if len(r_cap) else 0.0
+            if r_end <= max(0.5, 4 * tol):
+                continue
+            segs.append(_axis_cap_segment(end_name, r_end, z_end))
+            axis_caps_synthesised += 1
+            res.bridged_segments.append({"region": end_name, "action": "axis_cap_synthesised",
+                                         "z_mm": round(float(z_end), 4), "r_mm": round(r_end, 4)})
+    # bridge short shoulder/chamfer spans (<= 2 tol) into adjacent valid segments instead of hard-dropping
+    face_span_bridged = len(res.bridged_segments) - axis_caps_synthesised
     if len(segs) < 3:
         res.reason = "fewer than 3 profile segments"
         return res
-    # bridge short shoulder/chamfer spans (<= 2 tol) into adjacent valid segments instead of hard-dropping
-    face_span_bridged = len(res.bridged_segments)
     keep, _short_diag = _bridge_short_segments(segs, tol, res)
     if len(keep) < 3:
         res.reason = "fewer than 3 profile segments"
@@ -767,6 +921,9 @@ def build_revolve(mesh, regions, labels, tol, min_frac=0.85, gear=None, screw=No
             res.profile_refits.append({"region": sg["region"], "offset_mm": round(sh, 4), "points": int(k.sum())})
     segs = _split_steps(segs, Xall, tol, res)
     _chain_diag = {}
+    preserved_flip_count = 0
+    preserved_ids = set()
+    clamped_joins = None
     for _it in range(6):
         _chain_diag = {}
         order = _chain(segs, diag_out=_chain_diag)
@@ -799,6 +956,27 @@ def build_revolve(mesh, regions, labels, tol, min_frac=0.85, gear=None, screw=No
                 bad.append(k)
         if not bad:
             break
+        # a major coaxial shaft cylinder reversed by a distant/unbridged neighbour join is not a
+        # spurious sliver: keep it and clamp its joins back to its own data ends instead of dropping it
+        still_bad = []
+        n_preserved_now = 0
+        for k in bad:
+            sid = id(segs[order[k][0]])
+            if _is_major_coaxial_shaft(chain[k], tol) and _clamp_joins_to_data_ends(chain, joins, k):
+                n_preserved_now += 1
+                if sid not in preserved_ids:
+                    preserved_ids.add(sid)
+                    preserved_flip_count += 1
+                    res.bridged_segments.append({
+                        "region": chain[k]["region"], "action": "preserved_from_flip",
+                        "span_mm": round(abs(float(chain[k]["E1"][1]) - float(chain[k]["E0"][1])), 4)})
+            else:
+                still_bad.append(k)
+        if not still_bad:
+            if n_preserved_now:
+                clamped_joins = joins
+            break
+        bad = still_bad
         drop_ids = {id(segs[order[k][0]]) for k in bad}
         res.dropped_segments += [{"region": chain[k]["region"], "why": "reversed after trimming"} for k in bad]
         segs = [s for s in segs if id(s) not in drop_ids]
@@ -816,7 +994,11 @@ def build_revolve(mesh, regions, labels, tol, min_frac=0.85, gear=None, screw=No
         "axial_span_before": float(_short_diag["axial_span_before"]),
         "axial_span_after": float(_z_span(chain)),
         "fallback_used": bool(len(res.bridged_segments) > 0 or _chain_diag.get("bwd_steps", 0) > 0),
+        "axis_caps_synthesised": int(axis_caps_synthesised),
+        "preserved_flip_count": int(preserved_flip_count),
     }
+    if clamped_joins is not None:
+        joins = clamped_joins
     # build the wire
     from OCP.GC import GC_MakeSegment, GC_MakeArcOfCircle
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeWire, BRepBuilderAPI_MakeFace

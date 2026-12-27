@@ -178,3 +178,264 @@ def test_genuine_fidelity_failure_keeps_rejected_by_gate_handoff_parametric(tmp_
 
 def test_crease_denoise_default_is_off():
     assert Params().crease_denoise == "off"
+
+
+def _disk_cap(radius, n=48, z=0.0):
+    """CAD-tessellated flat circular cap: every vertex on the outer circle, triangles span r = 0."""
+    ang = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
+    V = np.c_[radius * np.cos(ang), radius * np.sin(ang), np.full(n, z)]
+    F = np.array([[0, i, i + 1] for i in range(1, n - 1)], dtype=int)
+    return V, F
+
+
+def _annulus_ring(r_in, r_out, n=48, z=0.0):
+    """Perimeter-only end ring of a hollow bore: triangles stay at r >= r_in > 0."""
+    ang = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
+    outer = np.c_[r_out * np.cos(ang), r_out * np.sin(ang), np.full(n, z)]
+    inner = np.c_[r_in * np.cos(ang), r_in * np.sin(ang), np.full(n, z)]
+    V = np.vstack([outer, inner])
+    faces = []
+    for i in range(n):
+        j = (i + 1) % n
+        faces.append([i, j, n + j])
+        faces.append([i, n + j, n + i])
+    return V, np.asarray(faces, dtype=int)
+
+
+def test_end_covers_axis_cad_cap_true_and_hollow_bore_ring_false():
+    from meshsolid.revolve import _end_covers_axis
+
+    a0 = np.zeros(3)
+    u = np.array([0.0, 0.0, 1.0])
+    e1 = np.array([1.0, 0.0, 0.0])
+    e2 = np.cross(u, e1)
+    rm = 28.72
+    zlo, zhi, endlen = 0.0, 100.0, 2.0
+
+    V, F = _disk_cap(11.11, z=0.0)
+    rr = np.hypot(V[:, 0], V[:, 1])
+    assert rr.min() > 0.25 * rm  # perimeter-only vertices: the old vertex test misses this cap
+    near = rr < 0.25 * rm
+    covered, faces = _end_covers_axis(V, F, a0, u, e1, e2, zlo, zhi, "lo", endlen, near=near)
+    assert covered is True
+    assert len(faces) > 0
+
+    V, F = _annulus_ring(8.0, 11.11, z=0.0)
+    rr = np.hypot(V[:, 0], V[:, 1])
+    near = rr < 0.25 * rm
+    covered, faces = _end_covers_axis(V, F, a0, u, e1, e2, zlo, zhi, "lo", endlen, near=near)
+    assert covered is False
+    assert len(faces) == 0
+
+
+def _make_solid_stepped_shaft_with_perimeter_caps():
+    """Solid stepped shaft (no bore) whose OCC tessellation puts end-cap vertices only on the
+    outer circles, plus a ~32 mm lower stub shaft."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+    def cyl(r, z0, z1):
+        return BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0.0, 0.0, z0), gp_Dir(0.0, 0.0, 1.0)), r, z1 - z0).Shape()
+
+    body = cyl(11.0, -120.0, -88.0)
+    for part in (cyl(28.0, -88.0, -76.0), cyl(19.5, -76.0, -32.0), cyl(11.0, -32.0, 50.0), cyl(7.25, 50.0, 130.0)):
+        body = BRepAlgoAPI_Fuse(body, part).Shape()
+    return body
+
+
+def test_solid_stepped_shaft_perimeter_only_bottom_cap_synthesises_axis_caps_and_keeps_stub():
+    solid = _make_solid_stepped_shaft_with_perimeter_caps()
+    mesh = shape_to_trimesh(solid, lin=0.05, ang=0.20)
+    assert mesh.is_watertight
+    V = np.asarray(mesh.vertices)
+    z = V[:, 2]
+    rr = np.hypot(V[:, 0], V[:, 1])
+    endlen = 0.02 * (z.max() - z.min())
+    assert rr[z < z.min() + endlen].min() > 0.25 * rr.max()
+
+    tol = 0.03
+    regions, labels, _ = segment(mesh, SegParams(tol=tol))
+    res = build_revolve(mesh, regions, labels, tol=tol)
+    assert res.ok, f"build_revolve failed: {res.reason}"
+    assert res.brepcheck_valid is True
+    assert res.n_solids == 1
+
+    profile_regions = [p["region"] for p in res.profile]
+    assert "axis" in profile_regions
+    assert "axis:cap_lo" in profile_regions
+    assert "axis:cap_hi" in profile_regions
+
+    rel_vol_err = abs(res.volume - res.mesh_volume) / max(res.mesh_volume, 1e-6)
+    assert rel_vol_err < 0.03, f"solid={res.volume:.1f} mesh={res.mesh_volume:.1f}"
+
+    diag = res.shoulder_chain_diag
+    for key in (
+        "gaps_detected",
+        "gaps_bridged",
+        "dropped_short_count",
+        "axial_span_before",
+        "axial_span_after",
+        "fallback_used",
+        "axis_caps_synthesised",
+        "preserved_flip_count",
+    ):
+        assert key in diag, f"missing shoulder_chain_diag key: {key}"
+    assert diag["axis_caps_synthesised"] == 2
+    assert diag["axial_span_after"] >= 245.0, diag
+    caps = [b for b in res.bridged_segments if b.get("action") == "axis_cap_synthesised"]
+    assert {c["region"] for c in caps} == {"axis:cap_lo", "axis:cap_hi"}
+    assert all("z_mm" in c and "r_mm" in c for c in caps)
+
+
+def test_hollow_bore_end_ring_does_not_synthesise_axis_or_caps():
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+    def cyl(r, z0, z1):
+        return BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0.0, 0.0, z0), gp_Dir(0.0, 0.0, 1.0)), r, z1 - z0).Shape()
+
+    tube = BRepAlgoAPI_Cut(cyl(11.11, -50.0, 50.0), cyl(8.0, -60.0, 60.0)).Shape()
+    mesh = shape_to_trimesh(tube, lin=0.05, ang=0.20)
+    tol = 0.03
+    regions, labels, _ = segment(mesh, SegParams(tol=tol))
+    res = build_revolve(mesh, regions, labels, tol=tol)
+    assert res.ok, res.reason
+    profile_regions = [p["region"] for p in res.profile]
+    assert "axis" not in profile_regions
+    assert "axis:cap_lo" not in profile_regions
+    assert "axis:cap_hi" not in profile_regions
+    assert res.shoulder_chain_diag["axis_caps_synthesised"] == 0
+    rel_vol_err = abs(res.volume - res.mesh_volume) / max(res.mesh_volume, 1e-6)
+    assert rel_vol_err < 0.03
+
+
+def _line_seg(region, p0, p1, n=100, fixed=False):
+    p0 = np.asarray(p0, float)
+    p1 = np.asarray(p1, float)
+    length = float(np.linalg.norm(p1 - p0))
+    d = (p1 - p0) / max(length, 1e-12)
+    return {
+        "region": region,
+        "curve": ("line", p0.copy(), d),
+        "t0": 0.0,
+        "t1": length,
+        "n": n,
+        "E0": p0.copy(),
+        "E1": p1.copy(),
+        "tm": 0.5 * length,
+        "fixed": fixed,
+    }
+
+
+def test_flip_guard_clamps_major_shaft_to_its_data_ends_and_scopes_by_length():
+    from meshsolid.revolve import _clamp_joins_to_data_ends, _is_major_coaxial_shaft
+
+    tol = 0.03
+    shaft = _line_seg(12, (11.11, -96.98), (11.11, -146.77))  # ~49.8 mm coaxial stub
+    sliver = _line_seg(6, (11.0, -127.5), (9.5, -129.0))       # short chamfer, not coaxial
+    short_coax = _line_seg(99, (11.0, 0.0), (11.0, -1.5))      # coaxial but < 2 mm
+    assert _is_major_coaxial_shaft(shaft, tol) is True
+    assert _is_major_coaxial_shaft(sliver, tol) is False
+    assert _is_major_coaxial_shaft(short_coax, tol) is False
+
+    prev = _line_seg(13, (2.39, 130.0), (2.39, 127.11))
+    nxt = _line_seg(334, (11.64, -96.98), (12.65, -94.89))
+    chain = [prev, shaft, nxt]
+    joins = [
+        ([np.array([11.11, -150.0])], None),
+        ([np.array([11.11, -100.0])], None),
+        ([np.array([2.39, 128.0])], None),
+    ]
+
+    def reversed_(k):
+        s = chain[k]
+        vin = joins[k - 1][0][-1]
+        vout = joins[k][0][0]
+        ti = float(np.dot(vin - s["curve"][1], s["curve"][2]))
+        to = float(np.dot(vout - s["curve"][1], s["curve"][2]))
+        dirn = np.sign(s["t1"] - s["t0"]) or 1.0
+        return (to - ti) * dirn <= 0
+
+    assert reversed_(1)
+    assert _clamp_joins_to_data_ends(chain, joins, 1) is True
+    assert not reversed_(1)
+    assert np.allclose(joins[0][0][-1], shaft["E0"])
+    assert np.allclose(joins[1][0][0], shaft["E1"])
+
+
+def test_scoped_flip_guard_preserves_major_shaft_drops_short_reversed_sliver_and_keeps_overlap_suppression(monkeypatch):
+    import meshsolid.revolve as R
+    from meshsolid.revolve import _suppress_overlaps
+
+    solid = _make_solid_stepped_shaft_with_perimeter_caps()
+    mesh = shape_to_trimesh(solid, lin=0.05, ang=0.20)
+    tol = 0.03
+    regions, labels, _ = segment(mesh, SegParams(tol=tol))
+
+    # Without an axis segment the chain joins a distant neighbour and reverses major shaft cylinders;
+    # the scoped guard keeps them instead of dropping them as "reversed after trimming".
+    monkeypatch.setattr(R, "_end_covers_axis", lambda *a, **k: (False, np.zeros(0, dtype=int)))
+    res = build_revolve(mesh, regions, labels, tol=tol)
+    assert res.ok, res.reason
+    preserved = [b for b in res.bridged_segments if b.get("action") == "preserved_from_flip"]
+    assert preserved, res.bridged_segments
+    assert res.shoulder_chain_diag["preserved_flip_count"] == len(preserved)
+    assert all(p["span_mm"] > max(5.0, 20 * tol) for p in preserved)
+    kept_regions = {p["region"] for p in res.profile}
+    for p in preserved:
+        assert p["region"] in kept_regions
+        assert not any(d["region"] == p["region"] and d["why"] == "reversed after trimming" for d in res.dropped_segments)
+    monkeypatch.undo()
+
+    # A short (< 2 mm axial) chamfer reversed by its join is still dropped as "reversed after trimming".
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone, BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+    def cyl(r, z0, z1):
+        return BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0.0, 0.0, z0), gp_Dir(0.0, 0.0, 1.0)), r, z1 - z0).Shape()
+
+    body = solid
+    ring = BRepAlgoAPI_Cut(
+        cyl(12.0, -120.1, -118.5),
+        BRepPrimAPI_MakeCone(gp_Ax2(gp_Pnt(0.0, 0.0, -120.0), gp_Dir(0.0, 0.0, 1.0)), 9.5, 11.0, 1.5).Shape(),
+    ).Shape()
+    chamfered = BRepAlgoAPI_Cut(body, ring).Shape()
+    cmesh = shape_to_trimesh(chamfered, lin=0.05, ang=0.20)
+    cregions, clabels, _ = segment(cmesh, SegParams(tol=tol))
+    base = build_revolve(cmesh, cregions, clabels, tol=tol)
+    assert base.ok, base.reason
+    chamfer_ids = {
+        p["region"] for p in base.profile
+        if p["kind"] == "line" and abs(p["from"][1] - p["to"][1]) < 2.0 and abs(p["from"][0] - p["to"][0]) > 0.5
+        and min(p["from"][1], p["to"][1]) < -120.0
+    }
+    assert chamfer_ids, base.profile
+
+    orig_join = R._join
+
+    def force_stub_exit(A, a_end, B, b_start, tol_):
+        pts, conn = orig_join(A, a_end, B, b_start, tol_)
+        a_end = np.asarray(a_end, float)
+        if abs(a_end[0] - 11.0) < 0.05 and a_end[1] < -120.0 and abs(np.asarray(B[2])[1]) < 0.99:
+            return [np.array([11.0, a_end[1] - 4.5])], None
+        return pts, conn
+
+    monkeypatch.setattr(R, "_join", force_stub_exit)
+    forced = build_revolve(cmesh, cregions, clabels, tol=tol)
+    monkeypatch.undo()
+    dropped_reversed = {d["region"] for d in forced.dropped_segments if d["why"] == "reversed after trimming"}
+    assert dropped_reversed & chamfer_ids, (forced.dropped_segments, chamfer_ids)
+    assert not any(
+        b.get("action") == "preserved_from_flip" and b["region"] in chamfer_ids for b in forced.bridged_segments
+    )
+
+    # Overlapping duplicate fits are still removed by _suppress_overlaps.
+    res_ov = RevolveResult()
+    strong = _line_seg(334, (12.0, -90.0), (12.0, -40.0), n=500)
+    overlap = _line_seg(11, (12.05, -88.0), (12.05, -42.0), n=40)
+    kept = _suppress_overlaps([strong, overlap], tol, res_ov)
+    assert [s["region"] for s in kept] == [334]
+    assert {"region": 11, "why": "overlaps region 334"} in res_ov.dropped_segments
