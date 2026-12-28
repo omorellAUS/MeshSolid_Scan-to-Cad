@@ -1,0 +1,481 @@
+"""Stage 2C: four-part Universal Auto-Solid metrology gate harness.
+
+Evaluates a written STEP solid against its source scan for the four locked roadmap parts
+(LIGHT_BRACKET, STAGE3, x2b1941, shoe_last) and reports one of three honest statuses:
+
+* ``pass``     - every hard gate met and no noise-floor / coverage limitation.
+* ``not_done`` - the part is limited by local scan noise (scan_noise_rms_mm > T/3) or by
+                 unsupported area; never reported as ``pass``.
+* ``fail``     - a measurable structural / validity / fallback / payload / runtime / accuracy miss.
+
+Reuses ``meshsolid.solid_check.verify_step_readback`` (STEP read-back), ``meshsolid.scan_noise.estimate``
+(local scan noise) and ``meshsolid.sew_fallback`` forbidden-zone rules (triangle fallback).
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from meshsolid.sew_fallback import FORBIDDEN_FALLBACK_ZONES, _zone_forbidden  # noqa: E402
+from meshsolid.solid_check import verify_step_readback  # noqa: E402
+
+PART_GATES = {
+    "LIGHT_BRACKET": {
+        "max_rms_mm": 0.030, "min_within_005_pct": 95.0, "max_faces": 100, "max_step_mb": 3.0,
+        "max_runtime_s": 300.0, "max_tri_fallback_frac": 0.02, "max_vol_drift_pct": 0.1,
+        "max_unsupported_area_frac": 0.05,
+    },
+    "STAGE3": {
+        "max_rms_mm": 0.030, "min_within_005_pct": 95.0, "max_faces": 400, "max_step_mb": 15.0,
+        "max_runtime_s": 300.0, "max_tri_fallback_frac": 0.02, "max_vol_drift_pct": 0.1,
+        "max_unsupported_area_frac": 0.05,
+    },
+    "x2b1941": {
+        "max_rms_mm": 0.050, "min_within_005_pct": None, "max_faces": None, "max_step_mb": None,
+        "max_runtime_s": 300.0, "max_tri_fallback_frac": 0.02, "max_vol_drift_pct": 0.1,
+        "max_unsupported_area_frac": 0.05,
+    },
+    "shoe_last": {
+        "max_rms_mm": 0.050, "min_within_005_pct": None, "max_faces": None, "max_step_mb": None,
+        "max_runtime_s": 300.0, "max_tri_fallback_frac": 0.02, "max_vol_drift_pct": 0.1,
+        "max_unsupported_area_frac": 0.05,
+    },
+}
+
+_PART_LOOKUP = {k.lower(): k for k in PART_GATES}
+
+TELEMETRY_FIELDS = (
+    "readback_ok", "valid_solid", "n_solids", "vol_drift_pct", "wrong_way_wires", "n_faces", "step_mb",
+    "runtime_s", "rms_mm", "p95_mm", "within_005_pct", "unsupported_area_frac", "scan_noise_rms_mm",
+    "kept_as_triangles_area_frac", "kept_as_triangles_by_zone",
+)
+
+CSV_COLUMNS = (
+    "part", "status", "reasons", "n_faces", "step_mb", "runtime_s", "rms_mm", "p95_mm", "within_005_pct",
+    "unsupported_area_frac", "scan_noise_rms_mm", "kept_as_triangles_area_frac", "vol_drift_pct", "readback_ok",
+)
+
+EXIT_PASS, EXIT_FAIL, EXIT_NOT_DONE = 0, 1, 2
+
+
+def get_part_gate(name):
+    """Return a copy of the locked gate profile for ``name`` (case-insensitive)."""
+    key = _PART_LOOKUP.get(str(name).strip().lower())
+    if key is None:
+        raise KeyError(f"unknown part {name!r}; known parts: {', '.join(PART_GATES)}")
+    gate = dict(PART_GATES[key])
+    gate["part"] = key
+    return gate
+
+
+def _num(v):
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if np.isfinite(f) else None
+
+
+def _truthy(v):
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "ok", "pass")
+    return bool(v)
+
+
+def _zone_counts(by_zone):
+    """Yield (zone, count) from {zone: count}, {zone: {"count": n}} or a list of zone names / dicts."""
+    if not by_zone:
+        return
+    if isinstance(by_zone, dict):
+        items = list(by_zone.items())
+    else:
+        counts = {}
+        for z in by_zone:
+            if isinstance(z, dict):
+                name, c = z.get("zone", "unclassified"), z.get("count", 1)
+            else:
+                name, c = z, 1
+            counts[str(name)] = counts.get(str(name), 0) + (_num(c) or 0)
+        items = list(counts.items())
+    for zone, c in items:
+        if isinstance(c, dict):
+            c = c.get("count", 0)
+        yield str(zone), (_num(c) or 0)
+
+
+def evaluate_part_gate(part_name, metrics, gate=None):
+    """Evaluate measured / read-back ``metrics`` against the locked gate of ``part_name``."""
+    g = dict(gate) if gate is not None else get_part_gate(part_name)
+    m = dict(metrics or {})
+    not_done = []
+    structural_fail = []
+    accuracy_fail = []
+
+    # --- STEP read-back / solid validity -------------------------------------------------------
+    if not _truthy(m.get("readback_ok")):
+        structural_fail.append("readback: STEP read-back did not pass (readback_ok=%r)" % (m.get("readback_ok"),))
+    if not _truthy(m.get("valid_solid")):
+        structural_fail.append("valid_solid: not a valid closed solid (valid_solid=%r)" % (m.get("valid_solid"),))
+    n_solids = _num(m.get("n_solids"))
+    if n_solids is None or int(n_solids) != 1:
+        structural_fail.append("n_solids: %r != 1" % (m.get("n_solids"),))
+    www = _num(m.get("wrong_way_wires")) or 0.0
+    if www > 0:
+        structural_fail.append("wrong_way_wires: %d > 0" % int(www))
+    drift = _num(m.get("vol_drift_pct"))
+    if drift is not None and abs(drift) > g["max_vol_drift_pct"]:
+        structural_fail.append("vol_drift: %.4f%% > %.4f%%" % (abs(drift), g["max_vol_drift_pct"]))
+
+    # --- triangle fallback gate ----------------------------------------------------------------
+    tri = _num(m.get("kept_as_triangles_area_frac"))
+    if tri is not None and tri >= g["max_tri_fallback_frac"]:
+        structural_fail.append("tri_fallback: kept_as_triangles_area_frac %.4f >= %.4f"
+                               % (tri, g["max_tri_fallback_frac"]))
+    for zone, count in _zone_counts(m.get("kept_as_triangles_by_zone")):
+        if count > 0 and _zone_forbidden(zone):
+            structural_fail.append("tri_fallback_zone: %d kept_as_triangles on forbidden zone %r"
+                                   % (int(count), zone))
+
+    # --- payload & runtime ---------------------------------------------------------------------
+    for key, lim_key in (("n_faces", "max_faces"), ("step_mb", "max_step_mb")):
+        lim = g.get(lim_key)
+        val = _num(m.get(key))
+        if lim is not None and val is not None and val > lim:
+            structural_fail.append("payload: %s %g > %g" % (key, val, lim))
+    lim = g.get("max_runtime_s")
+    rt = _num(m.get("runtime_s"))
+    if lim is not None and rt is not None and rt > lim:
+        structural_fail.append("runtime: runtime_s %g s > %g s" % (rt, lim))
+
+    # --- accuracy ------------------------------------------------------------------------------
+    rms = _num(m.get("rms_mm"))
+    if rms is None:
+        accuracy_fail.append("rms: rms_mm not measured")
+    elif rms > g["max_rms_mm"]:
+        accuracy_fail.append("rms: rms_mm %.4f > %.4f mm" % (rms, g["max_rms_mm"]))
+    if g.get("min_within_005_pct") is not None:
+        w = _num(m.get("within_005_pct"))
+        if w is None:
+            accuracy_fail.append("within_005: within_005_pct not measured")
+        elif w < g["min_within_005_pct"]:
+            accuracy_fail.append("within_005: within_005_pct %.2f < %.2f" % (w, g["min_within_005_pct"]))
+
+    # --- honest not_done triggers --------------------------------------------------------------
+    noise = _num(m.get("scan_noise_rms_mm"))
+    t_third = g["max_rms_mm"] / 3.0
+    if noise is not None and noise > t_third:
+        not_done.append("noise_floor: scan_noise_rms_mm %.4f mm > T/3 = %.4f mm (T = max_rms_mm %.4f mm)"
+                        % (noise, t_third, g["max_rms_mm"]))
+    unsup = _num(m.get("unsupported_area_frac"))
+    if unsup is not None and unsup > g["max_unsupported_area_frac"]:
+        not_done.append("unsupported_area: unsupported_area_frac %.4f > %.4f"
+                        % (unsup, g["max_unsupported_area_frac"]))
+
+    if not_done:
+        # Accuracy misses alongside a noise-floor / coverage limitation are attributed to not_done.
+        not_done.extend(accuracy_fail)
+        fail = list(structural_fail)
+        status = "fail" if structural_fail else "not_done"
+    else:
+        fail = structural_fail + accuracy_fail
+        status = "fail" if fail else "pass"
+
+    result = {
+        "part": g.get("part", str(part_name)),
+        "status": status,
+        "reasons": fail + not_done,
+        "fail_reasons": fail,
+        "not_done_reasons": not_done,
+        "gate": {k: v for k, v in g.items() if k != "part"},
+    }
+    for k in TELEMETRY_FIELDS:
+        result[k] = m.get(k)
+    for k, v in m.items():
+        if k not in result:
+            result[k] = v
+    return result
+
+
+# ---------------------------------------------------------------------------------------------
+# Measurement
+# ---------------------------------------------------------------------------------------------
+
+def _load_mesh(path):
+    import trimesh
+    mesh = trimesh.load(str(path), force="mesh", process=False)
+    if isinstance(mesh, trimesh.Scene):
+        mesh = trimesh.util.concatenate(tuple(mesh.geometry.values()))
+    return mesh
+
+
+def _read_shape(step_path):
+    from OCP.IFSelect import IFSelect_RetDone
+    from OCP.STEPControl import STEPControl_Reader
+    r = STEPControl_Reader()
+    if r.ReadFile(str(step_path)) != IFSelect_RetDone:
+        return None
+    if int(r.TransferRoots()) < 1:
+        return None
+    s = r.OneShape()
+    return None if s is None or s.IsNull() else s
+
+
+def _tessellate(shape, lin=0.01, ang=0.1):
+    """Tessellate ``shape`` into a trimesh (OCP 7.7 / 7.8 compatible static access)."""
+    import trimesh
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+
+    face_cast = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+    tri_of = getattr(BRep_Tool, "Triangulation_s", None) or BRep_Tool.Triangulation
+    BRepMesh_IncrementalMesh(shape, lin, False, ang, True)
+    verts, faces, off = [], [], 0
+    exp = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp.More():
+        face = face_cast(exp.Current())
+        loc = TopLoc_Location()
+        tri = tri_of(face, loc)
+        if tri is not None:
+            tr = loc.Transformation()
+            for i in range(1, tri.NbNodes() + 1):
+                p = tri.Node(i).Transformed(tr)
+                verts.append((p.X(), p.Y(), p.Z()))
+            rev = face.Orientation() == TopAbs_REVERSED
+            for i in range(1, tri.NbTriangles() + 1):
+                a, b, c = tri.Triangle(i).Get()
+                faces.append((off + a - 1, off + c - 1, off + b - 1) if rev
+                             else (off + a - 1, off + b - 1, off + c - 1))
+            off += tri.NbNodes()
+        exp.Next()
+    if not verts or not faces:
+        return None
+    return trimesh.Trimesh(vertices=np.asarray(verts, float), faces=np.asarray(faces, np.int64), process=False)
+
+
+def _surface_distance(points, mesh):
+    import trimesh
+    points = np.asarray(points, float)
+    if len(points) == 0:
+        return np.zeros(0)
+    try:
+        _cp, d, _tid = trimesh.proximity.closest_point(mesh, points)
+        return np.abs(np.asarray(d, float))
+    except Exception:  # noqa: BLE001  (e.g. proximity backend missing) -> vertex KD-tree fallback
+        from scipy.spatial import cKDTree
+        d, _ = cKDTree(np.asarray(mesh.vertices, float)).query(points)
+        return np.asarray(d, float)
+
+
+def _dense_samples(mesh, n=20000, seed=0):
+    import trimesh
+    pts = [np.asarray(mesh.vertices, float)]
+    try:
+        s, _ = trimesh.sample.sample_surface(mesh, int(n), seed=seed)
+        pts.append(np.asarray(s, float))
+    except Exception:  # noqa: BLE001
+        pass
+    return np.vstack(pts)
+
+
+def estimate_scan_noise_rms(scan):
+    """Local scan noise (median accepted patch rms_quadric) or None when the mesh is too small."""
+    try:
+        from meshsolid import scan_noise
+        est = scan_noise.estimate(scan)
+        summ = est.get("all")
+        if summ and summ.get("median_rms_quadric") is not None:
+            return float(summ["median_rms_quadric"])
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def measure_step_against_mesh(part_name, scan_path, step_path, runtime_s=0.0,
+                              kept_as_triangles_area_frac=0.0, kept_as_triangles_by_zone=None,
+                              expected_volume_mm3=None, scan_noise_rms_mm=None):
+    """Measure a written STEP against its scan and evaluate the part gate. Returns a telemetry row."""
+    gate = get_part_gate(part_name)
+    rb = verify_step_readback(step_path, expected_volume=expected_volume_mm3)
+    drift_frac = rb.get("volume_drift_frac")
+    metrics = {
+        "readback_ok": bool(rb.get("readback_ok")),
+        "valid_solid": bool(rb.get("valid_solid")),
+        "n_solids": rb.get("n_solids"),
+        "vol_drift_pct": None if drift_frac is None else float(drift_frac) * 100.0,
+        "wrong_way_wires": rb.get("wrong_way_wires", 0),
+        "n_faces": rb.get("n_faces"),
+        "step_mb": float(rb.get("step_file_bytes") or 0) / 1.0e6,
+        "runtime_s": float(runtime_s or 0.0),
+        "rms_mm": None, "p95_mm": None, "within_005_pct": None, "unsupported_area_frac": None,
+        "scan_noise_rms_mm": None,
+        "kept_as_triangles_area_frac": kept_as_triangles_area_frac,
+        "kept_as_triangles_by_zone": kept_as_triangles_by_zone,
+        "volume_mm3": rb.get("volume_mm3"),
+        "scan_path": str(scan_path),
+        "step_path": str(step_path),
+    }
+    if rb.get("read_error"):
+        metrics["read_error"] = rb["read_error"]
+
+    scan = None
+    try:
+        scan = _load_mesh(scan_path)
+    except Exception as exc:  # noqa: BLE001
+        metrics["scan_error"] = f"{type(exc).__name__}: {exc}"
+
+    step_mesh = None
+    shape = _read_shape(step_path)
+    if shape is not None:
+        try:
+            step_mesh = _tessellate(shape)
+        except Exception as exc:  # noqa: BLE001
+            metrics["tessellate_error"] = f"{type(exc).__name__}: {exc}"
+
+    if (scan is not None and step_mesh is not None and len(getattr(scan, "faces", []))
+            and len(step_mesh.faces)):
+        scan_pts = _dense_samples(scan)
+        step_pts = _dense_samples(step_mesh)
+        d_scan_to_step = _surface_distance(scan_pts, step_mesh)
+        d_step_to_scan = _surface_distance(step_pts, scan)
+        both = np.concatenate([d_scan_to_step, d_step_to_scan])
+        metrics["rms_mm"] = float(np.sqrt(np.mean(both ** 2)))
+        metrics["p95_mm"] = float(np.percentile(both, 95))
+        metrics["within_005_pct"] = float(100.0 * np.mean(both <= 0.05))
+        thr = max(0.5, 10.0 * gate["max_rms_mm"])
+        metrics["unsupported_threshold_mm"] = float(thr)
+        metrics["unsupported_area_frac"] = float(np.mean(d_step_to_scan > thr))
+        metrics["n_scan_samples"] = int(len(scan_pts))
+        metrics["n_step_samples"] = int(len(step_pts))
+
+    if scan_noise_rms_mm is not None:
+        metrics["scan_noise_rms_mm"] = float(scan_noise_rms_mm)
+        metrics["scan_noise_source"] = "override"
+    elif scan is not None:
+        metrics["scan_noise_rms_mm"] = estimate_scan_noise_rms(scan)
+        metrics["scan_noise_source"] = "meshsolid.scan_noise.estimate"
+
+    return evaluate_part_gate(part_name, metrics, gate)
+
+
+# ---------------------------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------------------------
+
+def _csv_value(v):
+    if isinstance(v, (list, tuple)):
+        return "; ".join(str(x) for x in v)
+    if isinstance(v, dict):
+        return json.dumps(v, sort_keys=True)
+    return "" if v is None else v
+
+
+def exit_code_for(rows):
+    statuses = [r.get("status") for r in rows]
+    if not statuses or any(s == "fail" for s in statuses):
+        return EXIT_FAIL
+    if any(s == "not_done" for s in statuses):
+        return EXIT_NOT_DONE
+    return EXIT_PASS
+
+
+def write_outputs(rows, json_out=None, csv_out=None):
+    summary = {
+        "n_parts": len(rows),
+        "n_pass": sum(r.get("status") == "pass" for r in rows),
+        "n_not_done": sum(r.get("status") == "not_done" for r in rows),
+        "n_fail": sum(r.get("status") == "fail" for r in rows),
+        "rows": rows,
+    }
+    summary["exit_code"] = exit_code_for(rows)
+    if json_out:
+        Path(json_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(json_out).write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+    if csv_out:
+        Path(csv_out).parent.mkdir(parents=True, exist_ok=True)
+        with open(csv_out, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(CSV_COLUMNS), extrasaction="ignore")
+            w.writeheader()
+            for r in rows:
+                w.writerow({c: _csv_value(r.get(c)) for c in CSV_COLUMNS})
+    return summary
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Stage 2C Universal Auto-Solid metrology gate harness")
+    ap.add_argument("--manifest", help="JSON list of {part, scan, step, runtime_s?, kept_as_triangles_area_frac?, "
+                                       "kept_as_triangles_by_zone?}")
+    ap.add_argument("--part")
+    ap.add_argument("--scan")
+    ap.add_argument("--step")
+    ap.add_argument("--runtime-s", type=float, default=0.0)
+    ap.add_argument("--kept-as-triangles-area-frac", type=float, default=0.0)
+    ap.add_argument("--expected-volume-mm3", type=float, default=None)
+    ap.add_argument("--scan-noise-rms-mm", type=float, default=None,
+                    help="explicit local scan noise override (mm)")
+    ap.add_argument("--json-out")
+    ap.add_argument("--csv-out")
+    args = ap.parse_args(argv)
+
+    jobs = []
+    if args.manifest:
+        data = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data = data.get("parts", [])
+        base = Path(args.manifest).resolve().parent
+        for item in data:
+            job = dict(item)
+            for k in ("scan", "step"):
+                p = Path(job[k])
+                job[k] = str(p if p.is_absolute() else base / p)
+            jobs.append(job)
+    elif args.part and args.scan and args.step:
+        jobs.append({"part": args.part, "scan": args.scan, "step": args.step, "runtime_s": args.runtime_s,
+                     "kept_as_triangles_area_frac": args.kept_as_triangles_area_frac,
+                     "expected_volume_mm3": args.expected_volume_mm3,
+                     "scan_noise_rms_mm": args.scan_noise_rms_mm})
+    else:
+        ap.error("provide --manifest or --part, --scan and --step")
+
+    rows = []
+    for job in jobs:
+        try:
+            row = measure_step_against_mesh(
+                job["part"], job["scan"], job["step"],
+                runtime_s=job.get("runtime_s", 0.0) or 0.0,
+                kept_as_triangles_area_frac=job.get("kept_as_triangles_area_frac", 0.0) or 0.0,
+                kept_as_triangles_by_zone=job.get("kept_as_triangles_by_zone"),
+                expected_volume_mm3=job.get("expected_volume_mm3"),
+                scan_noise_rms_mm=job.get("scan_noise_rms_mm"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            msg = f"error: {type(exc).__name__}: {exc}"
+            row = {"part": job.get("part"), "status": "fail", "reasons": [msg],
+                   "fail_reasons": [msg], "not_done_reasons": []}
+        rows.append(row)
+
+    summary = write_outputs(rows, args.json_out, args.csv_out)
+    for r in rows:
+        print(f"{r.get('part')}: {r.get('status')}" + (f" - {'; '.join(r.get('reasons') or [])}"
+                                                     if r.get("reasons") else ""))
+    if not (args.json_out or args.csv_out):
+        print(json.dumps(summary, indent=2, default=str))
+    return int(summary["exit_code"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
