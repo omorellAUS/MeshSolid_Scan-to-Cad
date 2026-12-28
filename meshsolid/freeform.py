@@ -122,6 +122,67 @@ class Sampler:
         return self.N[i]
 
 
+
+def _circumradii(pts, simp):
+    A, B, C = pts[simp[:, 0]], pts[simp[:, 1]], pts[simp[:, 2]]
+    a = np.linalg.norm(B - C, axis=1)
+    b = np.linalg.norm(A - C, axis=1)
+    c = np.linalg.norm(A - B, axis=1)
+    area2 = np.abs((B[:, 0] - A[:, 0]) * (C[:, 1] - A[:, 1]) - (C[:, 0] - A[:, 0]) * (B[:, 1] - A[:, 1]))
+    return a * b * c / np.maximum(2.0 * area2, 1e-18)
+
+
+def _surface_footprint_area(surf, u, v, mesh_area=None, scale_v=1.0, alpha_k=2.5, nf=240):
+    """3D area of the B-spline over the UV footprint occupied by the samples (u, v).
+
+    The footprint is the alpha shape of the samples in UV (Delaunay triangles whose circumradius is
+    at most alpha_k times the median), so staircase and concave boundaries are not filled in by the
+    convex hull. Area is the sum of triangle areas of surf.eval on a fine grid of occupied cells.
+    mesh_area is accepted for call symmetry and is not used here. Returns None if the footprint
+    cannot be built."""
+    from scipy.spatial import Delaunay
+    u = np.asarray(u, float).ravel()
+    v = np.asarray(v, float).ravel()
+    if len(u) < 3 or len(v) != len(u):
+        return None
+    sv = float(scale_v) if scale_v and scale_v > 0 else 1.0
+    pts = np.c_[u, v * sv]
+    if surf.pv:
+        per = 2.0 * np.pi * sv
+        pts_d = np.vstack([pts, pts + [0.0, per], pts - [0.0, per]])
+    else:
+        pts_d = pts
+    try:
+        tri = Delaunay(pts_d)
+    except Exception:  # noqa: BLE001  (degenerate / collinear UV)
+        return None
+    cr = _circumradii(pts_d, tri.simplices)
+    med = float(np.median(cr))
+    good = cr <= alpha_k * med if med > 0 else np.ones(len(cr), bool)
+    ua, ub = float(u.min()), float(u.max())
+    if surf.pv:
+        va, vb = 0.0, 2.0 * np.pi
+    else:
+        va, vb = float(v.min()), float(v.max())
+    if not (ub > ua and vb > va):
+        return None
+    us = np.linspace(ua, ub, nf + 1)
+    vs = np.linspace(va, vb, nf + 1)
+    UU, VV = np.meshgrid(us, vs, indexing="ij")
+    S = surf.eval(UU.ravel(), VV.ravel()).reshape(nf + 1, nf + 1, 3)
+    p00, p10, p01, p11 = S[:-1, :-1], S[1:, :-1], S[:-1, 1:], S[1:, 1:]
+    cell = (0.5 * np.linalg.norm(np.cross(p10 - p00, p11 - p00), axis=2)
+            + 0.5 * np.linalg.norm(np.cross(p11 - p00, p01 - p00), axis=2))
+    uc = 0.5 * (us[:-1] + us[1:])
+    vc = 0.5 * (vs[:-1] + vs[1:])
+    CU, CV = np.meshgrid(uc, vc, indexing="ij")
+    si = tri.find_simplex(np.c_[CU.ravel(), CV.ravel() * sv])
+    occ = ((si >= 0) & good[np.clip(si, 0, None)]).reshape(nf, nf)
+    if not np.any(occ):
+        return None
+    return float(cell[occ].sum())
+
+
 # ---------------------------------------------------------------- parametrisations
 def _rmf(C, T):
     """Rotation-minimising frame (double reflection) along polyline C with tangents T."""
@@ -221,7 +282,7 @@ def _uv_patch(P, N):
     return (P - c) @ e1, (P - c) @ e2
 
 
-def fit_freeform(P, N, tol, margin, kind=None, max_ctrl=(48, 32)):
+def fit_freeform(P, N, tol, margin, kind=None, max_ctrl=(48, 32), mesh_area=None, area_slack_limit=1.02):
     """Fit a B-spline surface to points P (normals N). Returns (Primitive or None, info dict)."""
     info = {}
     cands = []
@@ -234,6 +295,11 @@ def fit_freeform(P, N, tol, margin, kind=None, max_ctrl=(48, 32)):
         if uv is not None:
             cands.append(("patch", uv[0], uv[1], False, {}))
     best = None
+    guard = (mesh_area is not None and float(mesh_area) > 0
+             and area_slack_limit is not None and float(area_slack_limit) > 0)
+    saw_ripple = False
+    last_ripple = None
+    last_lam = None
     for name, u, v, pv, extra in cands:
         ua, ub = float(u.min() - margin), float(u.max() + margin)
         if pv:
@@ -243,6 +309,7 @@ def fit_freeform(P, N, tol, margin, kind=None, max_ctrl=(48, 32)):
             va, vb = float(v.min() - margin), float(v.max() + margin)
             circ = vb - va
         lu = ub - ua
+        scale_v = float(extra["rho"]) if pv else 1.0
         # control spacing: start coarse, refine until the fit is inside the tolerance
         for sp in (8.0, 5.0, 3.5, 2.5, 1.8):
             h = sp * max(tol, 0.05) * 10
@@ -251,19 +318,54 @@ def fit_freeform(P, N, tol, margin, kind=None, max_ctrl=(48, 32)):
             Bu = _basis_clamped(u, ua, ub, nu)
             Bv = _basis_periodic(v, nv) if pv else _basis_clamped(v, va, vb, nv)
             A = _tensor(Bu, Bv)
-            Q = _solve(A, P, nu, nv, pv, lam=1e-3 * len(P) / (nu * nv))
-            res = np.linalg.norm(A @ Q.reshape(-1, 3) - P, axis=1)
-            rms, p95 = float(np.sqrt(np.mean(res ** 2))), float(np.percentile(res, 95))
-            rec = {"param": name, "nu": nu, "nv": nv, "rms": rms, "p95": p95, "max": float(res.max())}
-            if best is None or rms < best[1]["rms"]:
-                best = (Surf(Q, ua, ub, pv, va, vb), rec)
-            if rms <= 0.5 * tol and p95 <= 1.2 * tol:
+            lam_base = 1e-3 * len(P) / (nu * nv)
+            chosen = None
+            for mult in ((1.0, 10.0, 100.0, 1000.0) if guard else (1.0,)):
+                lam = lam_base * mult
+                last_lam = float(lam)
+                Q = _solve(A, P, nu, nv, pv, lam=lam)
+                res = np.linalg.norm(A @ Q.reshape(-1, 3) - P, axis=1)
+                rms, p95 = float(np.sqrt(np.mean(res ** 2))), float(np.percentile(res, 95))
+                surf_c = Surf(Q, ua, ub, pv, va, vb)
+                area_ratio = None
+                if guard:
+                    fa_ = _surface_footprint_area(surf_c, u, v, mesh_area=mesh_area, scale_v=scale_v)
+                    if fa_ is not None and fa_ > 0:
+                        area_ratio = float(fa_ / float(mesh_area))
+                    if area_ratio is not None and area_ratio > float(area_slack_limit):
+                        saw_ripple = True
+                        last_ripple = {"param": name, "nu": nu, "nv": nv, "rms": rms, "p95": p95,
+                                       "max": float(res.max()), "area_ratio": area_ratio, "lam_used": float(lam)}
+                        continue
+                chosen = (surf_c, {"param": name, "nu": nu, "nv": nv, "rms": rms, "p95": p95,
+                                   "max": float(res.max()), "area_ratio": area_ratio, "lam_used": float(lam),
+                                   "ripple_guard_rejected": False})
+                break
+            if chosen is None:
+                continue
+            surf_c, rec = chosen
+            if best is None or rec["rms"] < best[1]["rms"]:
+                best = (surf_c, rec)
+            if rec["rms"] <= 0.5 * tol and rec["p95"] <= 1.2 * tol:
                 break
     if best is None:
+        if saw_ripple:
+            info["error"] = "ripple_guard_rejected"
+            info["ripple_guard_rejected"] = True
+            if last_ripple is not None:
+                info.update({k: last_ripple[k] for k in ("param", "nu", "nv", "rms", "p95", "max", "area_ratio", "lam_used")})
+            else:
+                info["area_ratio"] = None
+                info["lam_used"] = last_lam
+            return None, info
         info["error"] = "no parametrisation (neither tube nor height field)"
+        info["area_ratio"] = None
+        info["lam_used"] = None
+        info["ripple_guard_rejected"] = False
         return None, info
     surf, rec = best
     info.update(rec)
+    info.setdefault("ripple_guard_rejected", False)
     prim = F.Primitive("bspline", {"poles": surf.Q, "ua": surf.ua, "ub": surf.ub, "va": surf.va, "vb": surf.vb,
                                    "periodic_v": float(surf.pv)})
     prim._surf = surf
@@ -400,7 +502,8 @@ def smooth_clusters(mesh, labels, regions, max_angle_deg=12.0, min_regions=3, fa
 
 
 def apply_freeform(mesh, g, regions, labels, tol, region_points, accept_rms=0.5, accept_p95=1.5, log=None,
-                   faceted=False, deadline=None):
+                   faceted=False, deadline=None, fit_unassigned=True, max_bspline_patches=64,
+                   area_slack_limit=1.02, max_ctrl=(24, 24)):
     """Replace each smooth multi-primitive cluster by one B-spline region when the single surface fits
     the cluster within the tolerance (rms <= accept_rms*tol, p95 <= accept_p95*tol); small smooth
     neighbours (and unassigned faces) lying on the fitted surface are absorbed. Returns regions,
@@ -411,11 +514,20 @@ def apply_freeform(mesh, g, regions, labels, tol, region_points, accept_rms=0.5,
     area = np.asarray(mesh.area_faces)
     C = np.asarray(mesh.triangles_center)
     changed = False
+    bspline_patches = 0
+    total_control_poles = 0
+
+    def _cap_reached():
+        return max_bspline_patches > 0 and bspline_patches >= max_bspline_patches
     work = list(smooth_clusters(mesh, labels, regions, faceted=faceted))
     diag = float(np.linalg.norm(np.ptp(np.asarray(mesh.vertices), axis=0)))
     ctr = mesh.bounds.mean(0)
     import time as _time
     while work:
+        if _cap_reached():
+            log.append({"regions": [], "accepted": False, "stopped": "max_bspline_patches reached",
+                        "bspline_patches": bspline_patches, "total_control_poles": total_control_poles})
+            break
         if deadline is not None and _time.time() > deadline:
             # 1.0.2a stage cap: stop cleanly, the unfitted clusters keep their primitive regions
             log.append({"regions": [], "accepted": False, "stopped": f"time cap reached, {len(work)} cluster(s) not tried"})
@@ -427,7 +539,9 @@ def apply_freeform(mesh, g, regions, labels, tol, region_points, accept_rms=0.5,
             log.append({"regions": [int(x) for x in cl], "accepted": False, "reason": f"only {len(P)} samples"})
             continue
         ext = float(np.linalg.norm(np.ptp(P, axis=0)))
-        prim, info = fit_freeform(P, N, tol, margin=max(1.0, 0.08 * ext))
+        prim, info = fit_freeform(P, N, tol, margin=max(1.0, 0.08 * ext),
+                                  mesh_area=float(area[faces].sum()), area_slack_limit=area_slack_limit,
+                                  max_ctrl=max_ctrl)
         rec = {"regions": [int(x) for x in cl], "area": round(float(area[faces].sum()), 2), **info}
         if prim is None or info["rms_true"] > accept_rms * tol or info["p95_true"] > accept_p95 * tol:
             rec["accepted"] = False
@@ -467,8 +581,95 @@ def apply_freeform(mesh, g, regions, labels, tol, region_points, accept_rms=0.5,
         by[tid].flags = [x for x in by[tid].flags if x not in ("high_fit_residual", "small_region")] + ["freeform"]
         rec["accepted"] = True
         rec["region"] = int(tid)
+        bspline_patches += 1
+        total_control_poles += int(info.get("nu", 0)) * int(info.get("nv", 0))
+        rec["bspline_patches"] = bspline_patches
+        rec["total_control_poles"] = total_control_poles
         log.append(rec)
         changed = True
+
+    # Direct degree-3 B-spline fits for smooth components the segmenter left unassigned (labels < 0).
+    if fit_unassigned and not _cap_reached() and not (deadline is not None and _time.time() > deadline):
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+        from .segment import Region, MeshGraph
+        from .segment import region_points as _region_points
+        gg = g if g is not None else MeshGraph(mesh)
+        rp = region_points if region_points is not None else _region_points
+        comps = []
+        un = labels < 0
+        idx = np.where(un)[0]
+        if len(idx):
+            fa = np.asarray(mesh.face_adjacency)
+            both = un[fa[:, 0]] & un[fa[:, 1]]
+            remap = -np.ones(len(labels), int)
+            remap[idx] = np.arange(len(idx))
+            if np.any(both):
+                rr = remap[fa[both, 0]]
+                cc = remap[fa[both, 1]]
+                acomp = coo_matrix((np.ones(len(rr)), (rr, cc)), shape=(len(idx), len(idx)))
+                ncomp, comp = connected_components(acomp, directed=False)
+            else:
+                ncomp, comp = len(idx), np.arange(len(idx))
+            comps = [idx[comp == k] for k in range(int(ncomp))]
+        total_area = float(area.sum()) if len(area) else 0.0
+        comps.sort(key=lambda c: float(area[c].sum()), reverse=True)
+        next_id = max((int(r.id) for r in regions), default=-1) + 1
+        for comp_faces in comps:
+            if _cap_reached():
+                log.append({"regions": [], "accepted": False, "stopped": "max_bspline_patches reached",
+                            "source": "unassigned", "bspline_patches": bspline_patches,
+                            "total_control_poles": total_control_poles})
+                break
+            if deadline is not None and _time.time() > deadline:
+                log.append({"regions": [], "accepted": False,
+                            "stopped": "time cap reached, unassigned components not tried",
+                            "source": "unassigned"})
+                break
+            comp_faces = comp_faces[labels[comp_faces] < 0]
+            if len(comp_faces) == 0:
+                continue
+            comp_area = float(area[comp_faces].sum())
+            if len(comp_faces) < 20 or (total_area > 0 and comp_area / total_area < 0.002):
+                continue
+            P, N = rp(gg, comp_faces)
+            if len(P) < 20:
+                log.append({"regions": [], "accepted": False, "source": "unassigned",
+                            "reason": f"only {len(P)} samples", "n_faces": int(len(comp_faces))})
+                continue
+            ext = float(np.linalg.norm(np.ptp(P, axis=0)))
+            prim, info = fit_freeform(P, N, tol, margin=max(1.0, 0.08 * ext), mesh_area=comp_area,
+                                      area_slack_limit=area_slack_limit, max_ctrl=max_ctrl)
+            rec = {"regions": [], "source": "unassigned", "n_faces": int(len(comp_faces)),
+                   "area": round(comp_area, 2), **info}
+            if (prim is None or info.get("ripple_guard_rejected")
+                    or info.get("rms_true", np.inf) > accept_rms * tol
+                    or info.get("p95_true", np.inf) > accept_p95 * tol):
+                rec["accepted"] = False
+                log.append(rec)
+                continue
+            new_id = int(next_id)
+            next_id += 1
+            labels[comp_faces] = new_id
+            regions.append(Region(id=new_id, faces=np.asarray(comp_faces), primitive=prim,
+                                  area=comp_area, flags=["freeform", "from_unassigned"]))
+            by[new_id] = regions[-1]
+            bspline_patches += 1
+            total_control_poles += int(info.get("nu", 0)) * int(info.get("nv", 0))
+            rec["accepted"] = True
+            rec["region"] = new_id
+            rec["bspline_patches"] = bspline_patches
+            rec["total_control_poles"] = total_control_poles
+            log.append(rec)
+            changed = True
+        if _cap_reached() and not any(x.get("stopped") == "max_bspline_patches reached" for x in log):
+            remaining = [c for c in comps if np.any(labels[c] < 0) and len(c) >= 20
+                         and (total_area <= 0 or float(area[c].sum()) / total_area >= 0.002)]
+            if remaining:
+                log.append({"regions": [], "accepted": False, "stopped": "max_bspline_patches reached",
+                            "source": "unassigned", "bspline_patches": bspline_patches,
+                            "total_control_poles": total_control_poles})
+
     if not changed:
         return regions, labels, log
     out, remap = [], {}
