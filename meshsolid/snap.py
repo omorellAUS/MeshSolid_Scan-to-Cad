@@ -27,6 +27,31 @@ def _round(x, tol, grids=(1.0, 0.5)):
     return float(x), None
 
 
+CARDINAL_AXES = (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0]))
+
+
+def _tight_guard(old_rms, tol):
+    return max(1.15 * old_rms, old_rms + 0.1 * tol)
+
+
+def _rms(prim, P):
+    d = F.signed_distance(prim, P)
+    return float(np.sqrt(np.mean(d * d)))
+
+
+def _exact_cardinal(d):
+    """Signed cardinal unit vector equal to d within 1e-9, else None."""
+    if d is None:
+        return None
+    d = np.asarray(d, float)
+    for e in CARDINAL_AXES:
+        if np.linalg.norm(d - e) <= 1e-9:
+            return e.copy()
+        if np.linalg.norm(d + e) <= 1e-9:
+            return -e.copy()
+    return None
+
+
 def _dir_of(p):
     return p.params["normal"] if p.kind == "plane" else p.params.get("axis")
 
@@ -52,9 +77,13 @@ def refit_fixed_dir(kind, P, N, d, point_hint=None):
     raise ValueError(kind)
 
 
-def snap(mesh_graph, regions, tol=0.1, angle_deg=2.0, round_tol=0.03, do_round=True):
+def snap(mesh_graph, regions, tol=0.1, angle_deg=2.0, round_tol=0.03, do_round=True,
+         world_axis_deg=0.5, world_pos_snap_mm=1.0):
     g = mesh_graph
     log = []
+    axes_locked = 0
+    positions_snapped = 0
+    rejected_rms = 0
     pts = {r.id: region_points(g, r.faces) for r in regions}
     # ---- 1. direction clusters (unsigned), area weighted
     items = [(r, _dir_of(r.primitive)) for r in regions if r.primitive.kind in ("plane", "cylinder", "cone", "torus")]
@@ -71,6 +100,22 @@ def snap(mesh_graph, regions, tol=0.1, angle_deg=2.0, round_tol=0.03, do_round=T
         else:
             clusters.append([_u(d), r.area, [r]])
     clusters.sort(key=lambda c: -c[1])
+    # ---- 1b. world cardinal axis lock (before the orthogonal frame is built)
+    cardinal_clusters = set()
+    if world_axis_deg and world_axis_deg > 0:
+        for c in clusters:
+            best = None
+            for e in CARDINAL_AXES:
+                ang = _ang(c[0], e)
+                if best is None or ang < best[0]:
+                    best = (ang, e)
+            ang, e = best
+            if ang <= world_axis_deg:
+                e_signed = e * (1.0 if c[0] @ e >= 0 else -1.0)
+                log.append({"op": "world_axis_lock", "regions": [r.id for r in c[2]],
+                            "angle_deg": float(ang), "axis": e_signed.tolist()})
+                c[0] = e_signed.copy()
+                cardinal_clusters.add(id(c))
     # ---- 2. orthogonal frame from the two heaviest near-perpendicular clusters
     frame = []
     if clusters:
@@ -82,6 +127,8 @@ def snap(mesh_graph, regions, tol=0.1, angle_deg=2.0, round_tol=0.03, do_round=T
                 frame += [e2, np.cross(e1, e2)]
                 break
     for c in clusters:
+        if id(c) in cardinal_clusters:
+            continue  # keep the exact world cardinal direction
         for e in frame:
             if _ang(c[0], e) <= angle_deg:
                 log.append({"op": "snap_direction", "regions": [r.id for r in c[2]],
@@ -90,21 +137,49 @@ def snap(mesh_graph, regions, tol=0.1, angle_deg=2.0, round_tol=0.03, do_round=T
                 break
     # ---- 3. refit with fixed direction
     dir_of_region = {}
+    cardinal_locked = set()  # region ids whose cardinal world lock was accepted
     for c in clusters:
+        locked = id(c) in cardinal_clusters
         for r in c[2]:
             dir_of_region[r.id] = c[0]
             if r.primitive.kind in ("plane", "cylinder"):
                 P, N = pts[r.id]
                 old = r.primitive
                 new = refit_fixed_dir(old.kind, P, N, c[0])
-                if new.rms <= max(1.5 * old.rms, old.rms + 0.2 * tol):
+                guard = _tight_guard(old.rms, tol) if locked else max(1.5 * old.rms, old.rms + 0.2 * tol)
+                if new.rms <= guard:
                     r.primitive = new
+                    if locked:
+                        cardinal_locked.add(r.id)
+                        axes_locked += 1
                 else:
-                    log.append({"op": "reject_direction_snap", "region": r.id,
-                                "rms_old": old.rms, "rms_new": new.rms})
+                    if locked:
+                        rejected_rms += 1
+                        log.append({"op": "reject_world_axis_lock", "region": r.id,
+                                    "rms_old": old.rms, "rms_new": new.rms})
+                    else:
+                        log.append({"op": "reject_direction_snap", "region": r.id,
+                                    "rms_old": old.rms, "rms_new": new.rms})
             elif r.primitive.kind in ("cone", "torus"):
                 q = r.primitive.params
-                q["axis"] = c[0] * (1 if q["axis"] @ c[0] > 0 else -1)
+                new_axis = c[0] * (1 if q["axis"] @ c[0] > 0 else -1)
+                if locked:
+                    P, N = pts[r.id]
+                    old_rms = _rms(r.primitive, P)
+                    import copy as _copy
+                    cand = _copy.deepcopy(r.primitive)
+                    cand.params["axis"] = new_axis
+                    new_rms = _rms(cand, P)
+                    if new_rms <= _tight_guard(old_rms, tol):
+                        q["axis"] = new_axis
+                        cardinal_locked.add(r.id)
+                        axes_locked += 1
+                    else:
+                        rejected_rms += 1
+                        log.append({"op": "reject_world_axis_lock", "region": r.id,
+                                    "rms_old": old_rms, "rms_new": new_rms})
+                else:
+                    q["axis"] = new_axis
     # ---- 4. coplanar merge & coaxial merge
     planes = [r for r in regions if r.primitive.kind == "plane"]
     for i, a in enumerate(planes):
@@ -156,6 +231,61 @@ def snap(mesh_graph, regions, tol=0.1, angle_deg=2.0, round_tol=0.03, do_round=T
                     if r.primitive is a.primitive or r.primitive is b.primitive:
                         r.primitive = p
                 log.append({"op": "same_cylinder", "regions": [a.id, b.id]})
+    # ---- 4c. world origin / 1 mm grid coordinate snap for cardinal-locked primitives
+    if world_pos_snap_mm and world_pos_snap_mm > 0 and cardinal_locked:
+        import copy as _copy
+        seen = set()
+        for r in regions:
+            pr = r.primitive
+            if pr is None or id(pr) in seen or pr.kind not in ("plane", "cylinder", "cone", "torus"):
+                continue
+            group = [x for x in regions if x.primitive is pr]
+            if not any(x.id in cardinal_locked for x in group):
+                continue
+            e = _exact_cardinal(_dir_of(pr))
+            if e is None:
+                continue
+            seen.add(id(pr))
+            P = np.vstack([pts[x.id][0] for x in group])
+            N = np.vstack([pts[x.id][1] for x in group])
+            ids = [x.id for x in group]
+            old_rms = _rms(pr, P)
+            cand = _copy.deepcopy(pr)
+            if pr.kind == "plane":
+                d = float(pr.params["point"] @ e)
+                d_snap = float(np.round(d))
+                if not (0 < abs(d_snap - d) <= world_pos_snap_mm):
+                    continue
+                cand.params["point"] = np.asarray(pr.params["point"], float) + (d_snap - d) * e
+                old_v, new_v = d, d_snap
+            else:
+                key = "point" if "point" in pr.params else ("apex" if "apex" in pr.params else "center")
+                p0 = np.array(pr.params[key], float)
+                p1 = p0.copy()
+                changed = False
+                for k in range(3):
+                    if abs(e[k]) > 0.5:
+                        continue  # axial coordinate is free
+                    v = float(p0[k])
+                    vs = float(np.round(v))
+                    if 0 < abs(vs - v) <= world_pos_snap_mm:
+                        p1[k] = vs
+                        changed = True
+                if not changed:
+                    continue
+                cand.params[key] = p1
+                old_v, new_v = p0.tolist(), p1.tolist()
+            cand = F._finish(cand, P, N)
+            if cand.rms <= _tight_guard(old_rms, tol):
+                for x in group:
+                    x.primitive = cand
+                positions_snapped += 1
+                log.append({"op": "world_pos_snap", "kind": pr.kind, "regions": ids,
+                            "old": old_v, "new": new_v, "rms_old": float(old_rms), "rms_new": float(cand.rms)})
+            else:
+                rejected_rms += 1
+                log.append({"op": "reject_world_pos_snap", "kind": pr.kind, "regions": ids,
+                            "old": old_v, "candidate": new_v, "rms_old": float(old_rms), "rms_new": float(cand.rms)})
     # ---- 5. tangency: cylinder parallel to plane with |dist(axis,plane) - R| < tol -> exact
     for c in [r for r in regions if r.primitive.kind == "cylinder"]:
         q = c.primitive.params
@@ -263,7 +393,12 @@ def snap(mesh_graph, regions, tol=0.1, angle_deg=2.0, round_tol=0.03, do_round=T
             do_round=do_round, round_tol=round_tol)
     return {"frame": [e.tolist() for e in frame],
             "direction_clusters": [{"dir": c[0].tolist(), "regions": [r.id for r in c[2]]} for c in clusters],
-            "log": log}
+            "log": log,
+            "auto_constrain": {"world_axis_deg": float(world_axis_deg),
+                               "world_pos_snap_mm": float(world_pos_snap_mm),
+                               "axes_locked": int(axes_locked),
+                               "positions_snapped": int(positions_snapped),
+                               "rejected_rms": int(rejected_rms)}}
 
 
 def _adjacent(g, a, b):
