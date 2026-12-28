@@ -889,7 +889,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     _stage(rep, "load_repair")
     from .meshio import MeshInputError
     try:
-        mesh, mrep = load_mesh(input_path)
+        mesh, mrep, raw_mesh = load_mesh(input_path, return_raw=True)
     except MeshInputError as e:
         rep["status"] = "failed"
         rep["failure"] = f"input mesh: {e}. No STEP written."
@@ -904,6 +904,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         rep["units"] = _NZ.check_units(mesh)
     except Exception as ex:  # noqa: BLE001
         rep.setdefault("warnings", []).append(f"units check skipped ({type(ex).__name__}: {ex})")
+    working_faces = int(len(mesh.faces))
     CURRENT["deviation_mesh"] = None
     try:
         rec, dev, dinfo = _NZ.recognition_meshes(mesh, int(getattr(pr, "decimate_for_recognition", 300_000) or 300_000))
@@ -914,10 +915,16 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         rep["decimation"] = dinfo
         CURRENT["deviation_mesh"] = dev
         mesh = rec
+    # 2.1.2 Step 0B: when repair changed the surface (removed/added triangles), pin deviation to the
+    # untouched raw input scan instead of the repaired working copy.
+    from .meshio import repair_changed_surface
+    repair_altered = repair_changed_surface(mrep)
+    if repair_altered and raw_mesh is not None:
+        CURRENT["deviation_mesh"] = raw_mesh.copy()
     _stage(rep, "normalise")
     try:
         mesh, rep["normalise"] = _NZ.apply(mesh, getattr(pr, "normalise", "report") or "report")
-        if dinfo and (rep.get("normalise") or {}).get("applied") and CURRENT.get("deviation_mesh") is not None:
+        if (rep.get("normalise") or {}).get("applied") and CURRENT.get("deviation_mesh") is not None:
             full = CURRENT["deviation_mesh"].copy()
             full.apply_transform(np.asarray(rep["normalise"]["transform_scan_to_normalised"], float))
             CURRENT["deviation_mesh"] = full
@@ -1056,6 +1063,32 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                    "volume": float(mesh.volume) if mesh.is_watertight else None}
     if not mrep.watertight:
         rep["warnings"] = ["mesh is not watertight after repair; inside/outside classification may be wrong"]
+    # 2.1.2 Step 0B: structured ingest checks (non-fatal) and raw-scan reference hygiene.
+    _units = rep.get("units") or {}
+    rep["ingest"] = {
+        "units": _units.get("unit", "mm"),
+        "largest_extent_mm": _units.get("largest_extent_mm"),
+        "mis_scaled": bool(_units.get("mis_scaled", False)),
+        "winding_consistent": bool(mrep.winding_consistent),
+        "non_manifold_edges": int(mrep.non_manifold_edges),
+        "non_manifold_repaired": int(mrep.non_manifold_repaired),
+        "raw_faces": int(len(raw_mesh.faces)) if raw_mesh is not None else None,
+        "working_faces": int(working_faces),
+        "raw_reference_preserved": bool(raw_mesh is not None),
+        "repair_changed_surface": bool(repair_altered),
+        "deviation_reference": ("raw_scan" if repair_altered else
+                                ("full_resolution_working" if dinfo else "working_mesh")),
+    }
+    if rep["ingest"]["mis_scaled"]:
+        rep.setdefault("warnings", []).append(
+            "ingest: mesh size suggests the units are not millimetres ("
+            + str(_units.get("note") or "confirm units") + "); the mesh was not rescaled")
+    if not rep["ingest"]["winding_consistent"]:
+        rep.setdefault("warnings", []).append(
+            "ingest: face winding is not consistent after repair; inside/outside may be unreliable")
+    if rep["ingest"]["non_manifold_edges"] > 0:
+        rep.setdefault("warnings", []).append(
+            f"ingest: {rep['ingest']['non_manifold_edges']} non-manifold edges (>2 faces) remain after repair")
 
     if pr.notes:
         rep["notes"] = list(pr.notes)
