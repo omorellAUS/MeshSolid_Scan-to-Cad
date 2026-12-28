@@ -1987,6 +1987,37 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         if accepted and out_step:
             write_step(b.shape, out_step)
             rep["step"] = str(out_step)
+            # 2.1.2 Stage 2A: read the written STEP back from disk and verify it (report only).
+            try:
+                from .solid_check import verify_step_readback
+                from .occ_util import volume as _rb_volume
+                _expected_vol = None
+                try:
+                    _expected_vol = abs(float(_rb_volume(b.shape)))
+                except Exception:  # noqa: BLE001
+                    _expected_vol = None
+                _mesh_vol = None
+                if mesh is not None and getattr(mesh, "is_watertight", False):
+                    _mesh_vol = abs(float(mesh.volume))
+                if not _expected_vol and _mesh_vol:
+                    _expected_vol = _mesh_vol
+                _rb = verify_step_readback(out_step, expected_volume=_expected_vol or None)
+                if _mesh_vol is not None:
+                    _rb["mesh_volume_mm3"] = _mesh_vol
+                rep["step_readback"] = _rb
+                if not _rb.get("readback_ok"):
+                    rep.setdefault("warnings", []).append(
+                        "STEP read-back check failed: the written STEP is not one valid closed solid, has "
+                        "wrong-way wires, or its volume drifted more than 0.1% from the in-memory solid "
+                        f"(n_solids={_rb.get('n_solids')}, closed={_rb.get('closed')}, "
+                        f"volume_drift_frac={_rb.get('volume_drift_frac')}, "
+                        f"wrong_way_wires={_rb.get('wrong_way_wires')})"
+                        + (f"; read_error={_rb['read_error']}" if _rb.get("read_error") else ""))
+            except Exception as _rb_ex:  # noqa: BLE001
+                rep["step_readback"] = {"readback_ok": False,
+                                        "read_error": f"{type(_rb_ex).__name__}: {_rb_ex}"}
+                rep.setdefault("warnings", []).append(
+                    f"STEP read-back check skipped ({type(_rb_ex).__name__}: {_rb_ex})")
             rep["status"] = "ok"
             rep["end_reason"] = "ok"
             if pr.bearing_build == "envelope" and rep.get("bearing"):
