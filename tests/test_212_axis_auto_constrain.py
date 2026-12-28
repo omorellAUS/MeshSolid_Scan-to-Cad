@@ -67,8 +67,6 @@ def _is_cardinal_z(v):
 
 
 def test_plane_tilted_0p3_locks_to_world_z():
-    # 5 mm patch: on a noiseless 20 mm plane the 0.3 deg correction raises rms to
-    # ~0.032 mm, above the tight guard old + 0.1*tol = 0.01 mm, so it is rejected.
     g, regs = _region(_plane_mesh(0.3, size=5.0), "plane")
     assert not _is_cardinal_z(regs[0].primitive.params["normal"])
     info = snap(g, regs, tol=0.1)
@@ -78,7 +76,6 @@ def test_plane_tilted_0p3_locks_to_world_z():
 
 
 def test_cylinder_tilted_0p3_locks_to_world_z():
-    # 8 mm tall for the same tight-guard reason as the plane test.
     g, regs = _region(_cyl_mesh(0.3, height=8.0), "cylinder")
     info = snap(g, regs, tol=0.1)
     assert info["auto_constrain"]["axes_locked"] >= 1
@@ -87,11 +84,25 @@ def test_cylinder_tilted_0p3_locks_to_world_z():
 
 def test_large_noiseless_plane_0p3_rejected_by_tight_guard():
     g, regs = _region(_plane_mesh(0.3, size=20.0), "plane")
-    info = snap(g, regs, tol=0.1)
+    info = snap(g, regs, tol=0.05)
     assert info["auto_constrain"]["axes_locked"] == 0
     assert info["auto_constrain"]["rejected_rms"] >= 1
     assert any(l["op"] == "reject_world_axis_lock" for l in info["log"])
     assert not _is_cardinal_z(regs[0].primitive.params["normal"])
+
+
+def test_plane_20mm_tilted_0p3_locks_at_tol_0p1():
+    g, regs = _region(_plane_mesh(0.3, size=20.0), "plane")
+    info = snap(g, regs, tol=0.1)
+    assert info["auto_constrain"]["axes_locked"] >= 1, info["log"]
+    assert _is_cardinal_z(regs[0].primitive.params["normal"])
+
+
+def test_cylinder_20mm_tilted_0p3_locks_at_tol_0p1():
+    g, regs = _region(_cyl_mesh(0.3, height=20.0), "cylinder")
+    info = snap(g, regs, tol=0.1)
+    assert info["auto_constrain"]["axes_locked"] >= 1, info["log"]
+    assert _is_cardinal_z(regs[0].primitive.params["axis"])
 
 
 def test_plane_tilted_1p2_does_not_lock():

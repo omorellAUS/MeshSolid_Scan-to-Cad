@@ -34,6 +34,11 @@ def _tight_guard(old_rms, tol):
     return max(1.15 * old_rms, old_rms + 0.1 * tol)
 
 
+def _axis_lock_guard(old_rms, tol):
+    """Cardinal-lock angular refit guard (relaxed to 0.5*tol, approved on PR #66)."""
+    return max(1.15 * old_rms, old_rms + 0.5 * tol)
+
+
 def _rms(prim, P):
     d = F.signed_distance(prim, P)
     return float(np.sqrt(np.mean(d * d)))
@@ -146,7 +151,7 @@ def snap(mesh_graph, regions, tol=0.1, angle_deg=2.0, round_tol=0.03, do_round=T
                 P, N = pts[r.id]
                 old = r.primitive
                 new = refit_fixed_dir(old.kind, P, N, c[0])
-                guard = _tight_guard(old.rms, tol) if locked else max(1.5 * old.rms, old.rms + 0.2 * tol)
+                guard = _axis_lock_guard(old.rms, tol) if locked else max(1.5 * old.rms, old.rms + 0.2 * tol)
                 if new.rms <= guard:
                     r.primitive = new
                     if locked:
@@ -170,7 +175,7 @@ def snap(mesh_graph, regions, tol=0.1, angle_deg=2.0, round_tol=0.03, do_round=T
                     cand = _copy.deepcopy(r.primitive)
                     cand.params["axis"] = new_axis
                     new_rms = _rms(cand, P)
-                    if new_rms <= _tight_guard(old_rms, tol):
+                    if new_rms <= _axis_lock_guard(old_rms, tol):
                         q["axis"] = new_axis
                         cardinal_locked.add(r.id)
                         axes_locked += 1
