@@ -94,14 +94,32 @@ def check_mesh_file(path: str):
     return raw
 
 
-def load_mesh(path: str, merge_tol: float = 1e-6, max_hole_edges: int = 32):
+def load_mesh(path: str, merge_tol: float = 1e-6, max_hole_edges: int = 32, return_raw: bool = False):
     """Load STL/OBJ and repair. Returns (trimesh.Trimesh, RepairReport).  Raises MeshInputError for
-    files that are not a usable mesh."""
+    files that are not a usable mesh.
+
+    With ``return_raw=True`` returns (mesh, RepairReport, raw): ``raw`` is an independent copy of the
+    triangles exactly as read from the file, before any repair (vertex merge, duplicate/internal-wall
+    removal, hole fill, winding fix), for use as the non-destructive metrology reference."""
     raw = check_mesh_file(path)
+    raw_snapshot = None
+    if return_raw:
+        raw_snapshot = trimesh.Trimesh(np.array(raw.vertices, dtype=float, copy=True),
+                                       np.array(raw.faces, dtype=np.int64, copy=True), process=False)
     mesh, rep = repair_mesh(raw.vertices, raw.faces, merge_tol, max_hole_edges)
     if len(mesh.faces) < 4:
         raise MeshInputError(f"{path}: repair left {len(mesh.faces)} triangles (all degenerate or duplicate)")
+    if return_raw:
+        return mesh, rep, raw_snapshot
     return mesh, rep
+
+
+def repair_changed_surface(rep: RepairReport) -> bool:
+    """True when repair removed or added triangles (degenerate/duplicate/internal-wall removal,
+    non-manifold repair, hole fill), so the working mesh surface differs from the raw input.
+    Vertex merging alone only welds coincident STL corners and does not change the surface."""
+    return bool(rep.removed_degenerate or rep.removed_duplicate or rep.removed_internal_walls
+                or rep.non_manifold_repaired or rep.holes_filled)
 
 
 def _edge_counts(f):

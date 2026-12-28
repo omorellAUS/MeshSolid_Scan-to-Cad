@@ -155,8 +155,8 @@ def check_units(mesh):
                     note=(f"largest extent {ext:.0f} mm looks like a millimetre mesh scaled by "
                           "25.4 (inches treated as millimetres). Confirm units before build."))
     elif 0 < ext < 1.0:
-        info.update(unit="m (scaled x1000 to mm)", mis_scaled=True, scale_factor=0.001,
-                    note="largest extent < 1: interpreted as metres and scaled to mm")
+        info.update(unit="mm (possible m)", mis_scaled=True, scale_factor=1.0,
+                    note="largest extent < 1: looks like metres (not auto-scaled; confirm units)")
     elif 2.0 <= ext <= 20.0:
         info.update(unit="mm", possible_inches=True,
                     note="small part; a mm export and an inch export look the same by size alone")
