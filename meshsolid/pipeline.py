@@ -1607,11 +1607,13 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
             attempts.append(a)
             if not b.ok:
                 retry_free_edges = _attempt_free_edges(b, [a])
-                if (prev_free_edges is not None and prev_free_edges >= 0 and retry_free_edges >= 0
+                if (prev_free_edges is not None and prev_free_edges >= 0
+                        and retry_free_edges is not None and retry_free_edges >= 0
                         and retry_free_edges >= prev_free_edges):
                     a["early_exit_reason"] = f"free_edges did not improve ({prev_free_edges} -> {retry_free_edges})"
                     break
-                if retry_free_edges >= 0 and (prev_free_edges is None or retry_free_edges < prev_free_edges):
+                if (retry_free_edges is not None and retry_free_edges >= 0
+                        and (prev_free_edges is None or retry_free_edges < prev_free_edges)):
                     prev_free_edges = retry_free_edges
     fill_faces = None
     if special and pr.builder == "auto":
