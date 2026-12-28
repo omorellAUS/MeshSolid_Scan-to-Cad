@@ -51,6 +51,9 @@ class SegParams:
     max_iters: int = 400
     kinds: tuple = ("plane", "cylinder", "cone", "sphere", "torus")
     strict_torus: bool = False  # CAD tessellation: reject tori a narrow band cannot determine (torus_determined)
+    max_regions: int = 160          # stop carving primitives once this many regions are accepted (0 = no cap)
+    freeform_sliver_frac: float = 0.003   # accepted region below this fraction of total area counts as a sliver
+    freeform_sliver_streak: int = 8       # consecutive sliver accepts that stop carving (0 = disabled)
 
 
 class MeshGraph:
@@ -242,7 +245,27 @@ def sharp_components(g: MeshGraph, sp: SegParams):
     return lab, int((~smooth).sum())
 
 
+def _seed_normal_spread_deg(g, patch):
+    """Area-weighted mean normal of a seed patch and the angle spread (deg) of its face normals.
+
+    Returns (max_angle, p95_angle). Max is used to call a patch flat (one outlier keeps it
+    from looking flat); p95 is used to call a patch clearly curved (one outlier does not).
+    """
+    if len(patch) == 0:
+        return 180.0, 180.0
+    w = g.area[patch]
+    mean = (g.fn[patch] * w[:, None]).sum(axis=0)
+    nrm = float(np.linalg.norm(mean))
+    if nrm < 1e-15:
+        return 180.0, 180.0
+    mean = mean / nrm
+    ang = np.degrees(np.arccos(np.clip(g.fn[patch] @ mean, -1.0, 1.0)))
+    return float(ang.max()), float(np.percentile(ang, 95))
+
+
 def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 0):
+    import time as _time_wall
+    t_seg0 = _time_wall.perf_counter()
     sp = sp or SegParams()
     g = MeshGraph(mesh)
     rng = np.random.default_rng(rng_seed)
@@ -258,7 +281,17 @@ def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 
     _left = _B.time_left()
     t_stop = _time.time() + 0.4 * _left if np.isfinite(_left) else None
     budget_hit = False
+    early_stop_reason = None
+    sliver_streak = 0
+    seed_fits_skipped = 0
+    curved_kinds = ("cylinder", "cone", "sphere", "torus")
+    flat_spread_deg = min(4.0, sp.normal_deg * 0.25)
     for c in np.unique(lab):
+        if early_stop_reason is not None:
+            break
+        if sp.max_regions > 0 and len(prims) >= sp.max_regions:
+            early_stop_reason = "max_regions"
+            break
         if t_stop is not None and _time.time() > t_stop:
             budget_hit = True
             break
@@ -278,11 +311,16 @@ def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 
         if best is not None:
             label[comp] = len(prims)
             prims.append(best)
+            if sp.max_regions > 0 and len(prims) >= sp.max_regions:
+                early_stop_reason = "max_regions"
+                break
             continue
         allowed = np.zeros(len(g.Fc), bool)
         allowed[comp] = True
         empty_rounds = 0
         for _ in range(sp.max_iters):
+            if early_stop_reason is not None:
+                break
             if t_stop is not None and _time.time() > t_stop:
                 budget_hit = True
                 break
@@ -294,7 +332,28 @@ def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 
             seeds = rng.choice(free, ns, replace=False, p=g.area[free] / g.area[free].sum())
             cands = []
             for s in seeds:
-                for k in sp.kinds:
+                # normal spread on a neighbourhood large enough for curvature to show
+                spread_patch = _seed_patch(g, int(s), allowed, sp, n=16)
+                spread_max, spread_p95 = _seed_normal_spread_deg(g, spread_patch)
+                is_flat = spread_max < flat_spread_deg
+                plane_seed = None
+                if "plane" in sp.kinds:
+                    plane_seed = fit_region(g, spread_patch, "plane")
+                plane_rms = None if plane_seed is None else float(plane_seed.rms)
+                skip_plane = ("plane" in sp.kinds and spread_p95 > sp.normal_deg
+                              and plane_rms is not None and plane_rms > sp.tol)
+                kind_order = list(sp.kinds)
+                if is_flat and "plane" in sp.kinds:
+                    kind_order = ["plane"] + [k for k in kind_order if k != "plane"]
+                plane_covers_seed = False
+                allowed_area = float(g.area[allowed].sum())
+                for k in kind_order:
+                    if k == "plane" and skip_plane:
+                        seed_fits_skipped += 1
+                        continue
+                    if plane_covers_seed and k in curved_kinds:
+                        seed_fits_skipped += 1
+                        continue
                     # smallest seed patch with enough points for the kind (big patches straddle blends)
                     patch = _seed_patch(g, int(s), allowed, sp, n=PATCH_SIZE[k])
                     p0 = fit_region(g, patch, k)
@@ -306,6 +365,13 @@ def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 
                         continue
                     a = g.area[faces].sum()
                     cands.append((a * (1 - 0.03 * KIND_ORDER[k]), faces, p))
+                    # Flat seed whose plane both fits the seed and grows a region that covers
+                    # essentially all remaining area of this component: curved kinds cannot add
+                    # a better explanation, so skip them. A plane strip on a cylinder covers only
+                    # part of the component, so cylinders/cones/spheres/tori are still tried.
+                    if (k == "plane" and is_flat and plane_rms is not None and plane_rms <= sp.tol
+                            and allowed_area > 0 and a >= 0.85 * allowed_area):
+                        plane_covers_seed = True
             if not cands:
                 empty_rounds += 1
                 if empty_rounds >= 6:
@@ -318,6 +384,16 @@ def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 
             label[faces] = len(prims)
             prims.append(p)
             allowed[faces] = False
+            if sp.max_regions > 0 and len(prims) >= sp.max_regions:
+                early_stop_reason = "max_regions"
+                break
+            if float(g.area[faces].sum()) / total < sp.freeform_sliver_frac:
+                sliver_streak += 1
+            else:
+                sliver_streak = 0
+            if sp.freeform_sliver_streak > 0 and sliver_streak >= sp.freeform_sliver_streak:
+                early_stop_reason = "freeform_diminishing_returns"
+                break
     _relax(g, label, prims, sp)
     n_simpl, n_abs = _consolidate(g, label, prims, sp)
     n_merged = _merge_small(g, label, prims, sp, total)
@@ -327,7 +403,12 @@ def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 
             "regions_simplified": n_simpl, "regions_absorbed": n_abs,
             "unassigned_faces": int((label < 0).sum()),
             "unassigned_area_frac": float(g.area[label < 0].sum() / total),
-            "budget_hit": budget_hit}
+            "budget_hit": budget_hit,
+            "segment_seconds": float(_time_wall.perf_counter() - t_seg0),
+            "n_regions": int(len(regions)),
+            "early_stop_reason": early_stop_reason,
+            "seed_fits_skipped": int(seed_fits_skipped),
+            "primitive_area_frac": float(g.area[label >= 0].sum() / total) if total > 0 else 0.0}
     return regions, label, info
 
 
