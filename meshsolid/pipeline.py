@@ -903,6 +903,175 @@ def _report_step_features(rep, out_step):
             f"STEP feature report skipped ({type(exc).__name__}: {exc})")
 
 
+def _probe_sew_fallback(rep, b, mesh, labels, regions=None):
+    """2.1.2 W2: measure whether a triangle-fallback sew would close a failed build.
+
+    Report only: the probe writes no files and leaves the pipeline result unchanged.
+    Residual triangles are the union of unassigned triangles (labels < 0) and triangles whose
+    label matches a "region" id in rep["hybrid_export"]["quarantined_regions"].
+
+    Zones come from segment.Region data: explicit zone/role/kind/flags values naming a bore or
+    datum; cylinder primitives whose mesh normals mostly point toward the axis (bore); and the
+    largest-area plane region, used as the primary datum because Region has no datum field.
+    All other triangles, including unassigned ones, have zone None.
+    """
+    try:
+        t_start = time.perf_counter()
+        import math
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+        from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher
+        from OCP.TopAbs import TopAbs_FACE
+        from OCP.TopExp import TopExp_Explorer
+        from OCP.TopoDS import TopoDS
+        from .sew_fallback import build_triangle_fallback_faces, sew_with_fallback
+
+        def get(obj, name, default=None):
+            if isinstance(obj, dict):
+                return obj.get(name, default)
+            return getattr(obj, name, default)
+
+        # Sew a copy so sewing cannot change the tolerances of the original debug shape.
+        shape = BRepBuilderAPI_Copy(b.debug_shape, True, False).Shape()
+        cast = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+        seen = IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher()
+        primary = []
+        exp = TopExp_Explorer(shape, TopAbs_FACE)
+        while exp.More():
+            f = cast(exp.Current())
+            if not seen.Contains(f):
+                seen.Add(f)
+                primary.append(f)
+            exp.Next()
+
+        V = np.asarray(mesh.vertices, dtype=float).reshape(-1, 3)
+        tris = np.asarray(mesh.faces, dtype=np.int64).reshape(-1, 3)
+        lab = np.asarray(labels)
+        if lab.ndim != 1 or len(lab) != len(tris):
+            raise ValueError("labels must contain one region label per mesh triangle")
+
+        hybrid = rep.get("hybrid_export")
+        qrecords = hybrid.get("quarantined_regions") if isinstance(hybrid, dict) else None
+        qids = set()
+        for rec in qrecords or []:
+            if isinstance(rec, dict) and rec.get("region") is not None:
+                rid = int(rec["region"])
+                if rid >= 0:
+                    qids.add(rid)
+        mask = lab < 0
+        if qids:
+            mask = mask | np.isin(lab, sorted(qids))
+            residual_source = "labels<0 + hybrid_export.quarantined_regions[].region"
+        else:
+            residual_source = "labels<0 (no quarantined region ids in hybrid_export)"
+        idx = np.flatnonzero(mask)
+        residual = tris[idx]
+
+        region_list = list(regions.values()) if isinstance(regions, dict) else list(
+            regions if regions is not None else [])
+        by_id = {}
+        for pos, r in enumerate(region_list):
+            rid = get(r, "id", pos)
+            by_id[int(rid)] = r
+
+        planes = []
+        for rid, r in by_id.items():
+            prim = get(r, "primitive")
+            if str(get(prim, "kind", "") or "").lower() == "plane":
+                area = get(r, "area", None)
+                if area is not None and math.isfinite(float(area)):
+                    planes.append((-float(area), rid))
+        primary_datum = min(planes)[1] if planes else None
+
+        zone_by_region = {}
+        zone_by_face = []
+        for i in idx:
+            rid = int(lab[i])
+            if rid < 0 or rid not in by_id:
+                zone_by_face.append(None)
+                continue
+            if rid not in zone_by_region:
+                r = by_id[rid]
+                prim = get(r, "primitive")
+                kind = str(get(prim, "kind", "") or "").strip().lower()
+                tags = [get(r, "zone"), get(r, "role"), get(r, "kind"), kind]
+                tags.extend(list(get(r, "flags", None) or []))
+                tags = {str(t).strip().lower() for t in tags if isinstance(t, str)}
+                zone = None
+                if tags & {"bore", "primary_bore"}:
+                    zone = "bore"
+                elif tags & {"datum", "primary_datum"}:
+                    zone = "datum"
+                elif kind == "cylinder":
+                    if "hole" in tags:
+                        zone = "bore"
+                    p = get(prim, "params", None) or {}
+                    if zone is None and all(k in p for k in ("point", "axis")):
+                        members = tris[lab == rid]
+                        pts = V[members]
+                        cross = np.cross(pts[:, 1] - pts[:, 0], pts[:, 2] - pts[:, 0])
+                        axis = np.asarray(p["axis"], dtype=float)
+                        norm = float(np.linalg.norm(axis))
+                        if norm > 0.0:
+                            axis = axis / norm
+                            radial = pts.mean(axis=1) - np.asarray(p["point"], dtype=float)
+                            radial = radial - np.outer(radial @ axis, axis)
+                            score = np.einsum("ij,ij->i", radial, cross)
+                            weights = np.linalg.norm(cross, axis=1)
+                            inward = float(weights[score < 0.0].sum())
+                            outward = float(weights[score > 0.0].sum())
+                            if inward > outward:
+                                zone = "bore"
+                elif kind == "plane" and rid == primary_datum:
+                    zone = "datum"
+                zone_by_region[rid] = zone
+            zone_by_face.append(zone_by_region[rid])
+
+        total_area = get(mesh, "area", None)
+        if total_area is None:
+            all_pts = V[tris]
+            total_area = float(0.5 * np.linalg.norm(
+                np.cross(all_pts[:, 1] - all_pts[:, 0], all_pts[:, 2] - all_pts[:, 0]), axis=1).sum())
+        tri_faces, fallback_report = build_triangle_fallback_faces(
+            V, residual, total_mesh_area=float(total_area), zone_by_face=zone_by_face)
+        solid, tel = sew_with_fallback(primary, tri_faces, fallback_report=fallback_report)
+        would_close = bool(solid is not None and tel.get("valid_solid"))
+        del solid
+
+        def safe(o):
+            if isinstance(o, dict):
+                return {str(k): safe(v) for k, v in o.items()}
+            if isinstance(o, (list, tuple)):
+                return [safe(v) for v in o]
+            if isinstance(o, np.generic):
+                o = o.item()
+            if isinstance(o, float) and not math.isfinite(o):
+                return None
+            if o is None or isinstance(o, (str, bool, int, float)):
+                return o
+            return str(o)
+
+        result = {
+            "would_close": would_close,
+            "free_edges": tel.get("free_edges"),
+            "n_shells": tel.get("n_shells"),
+            "n_primary_faces": len(primary),
+            "n_residual_triangles": int(len(residual)),
+            "kept_as_triangles_area_frac": fallback_report.get("kept_as_triangles_area_frac"),
+            "kept_as_triangles_count": fallback_report.get("kept_as_triangles_count"),
+            "kept_as_triangles_by_zone": fallback_report.get("kept_as_triangles_by_zone", {}),
+            "gate_ok": bool(fallback_report.get("gate_ok") and tel.get("gate_ok")),
+            "gate_reason": fallback_report.get("gate_reason") or tel.get("gate_reason"),
+            "runtime_s": float(time.perf_counter() - t_start),
+            "residual_source": residual_source,
+        }
+        result = safe(result)
+        json.dumps(result, allow_nan=False)
+        rep["sew_fallback_probe"] = result
+    except Exception as exc:  # noqa: BLE001
+        rep.setdefault("warnings", []).append(
+            f"sew fallback probe skipped ({type(exc).__name__}: {exc})")
+
+
 def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png, measurements):
     t0 = time.time()
     from .support_gate import MISSING_MATERIAL_DOC
@@ -2102,6 +2271,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                     rep.setdefault("warnings", []).append(
                         f"hybrid_export skipped: {type(_hx).__name__}: {_hx}"
                     )
+                _probe_sew_fallback(rep, b, mesh, labels, regions=regions)
 
     _stage(rep, "preview")
     if preview_png:
