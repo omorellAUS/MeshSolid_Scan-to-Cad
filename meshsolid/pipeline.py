@@ -878,6 +878,31 @@ def _run(input_path, out_step, report_path, pr, deviation_ply, preview_png, meas
     return out
 
 
+def _report_step_features(rep, out_step):
+    """2.1.2 Stage 3A: add a compact report-only summary of the written STEP's features."""
+    try:
+        if not rep.get("step_readback", {}).get("readback_ok"):
+            return
+        from .step_feature_extract import extract_step_features
+        ext = extract_step_features(out_step, require_valid_solid=True)
+        if not ext.get("ok"):
+            raise ValueError(ext.get("reason") or "step_feature_extraction_failed")
+        rep["step_features"] = {
+            "n_features": ext["n_features"],
+            "counts_by_type": ext["counts_by_type"],
+            "counts_by_provenance": ext["counts_by_provenance"],
+            "area_by_provenance": ext["area_by_provenance"],
+            "total_area_mm2": ext["total_area_mm2"],
+            "bspline_bounded_ok": sum(
+                1 for f in ext["features"]
+                if f.get("type") == "bspline" and (f.get("params") or {}).get("bounded_ok") is True
+            ),
+        }
+    except Exception as exc:  # noqa: BLE001
+        rep.setdefault("warnings", []).append(
+            f"STEP feature report skipped ({type(exc).__name__}: {exc})")
+
+
 def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png, measurements):
     t0 = time.time()
     from .support_gate import MISSING_MATERIAL_DOC
@@ -2018,6 +2043,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                                         "read_error": f"{type(_rb_ex).__name__}: {_rb_ex}"}
                 rep.setdefault("warnings", []).append(
                     f"STEP read-back check skipped ({type(_rb_ex).__name__}: {_rb_ex})")
+            _report_step_features(rep, out_step)
             rep["status"] = "ok"
             rep["end_reason"] = "ok"
             if pr.bearing_build == "envelope" and rep.get("bearing"):
