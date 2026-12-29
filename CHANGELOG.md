@@ -1,3 +1,37 @@
+# MeshSolid 2.1.2
+
+Telemetry and safety scaffolding in PRs #63–#74. Universal Auto-Solid gates are unmeasured.
+
+- PR #74 (`bce529d`, merge `420dcc9`): report-only `sew_with_fallback` rescue probe in the `builder_failed` path, written to `rep['sew_fallback_probe']`.
+- PR #73 (`c303718`, merge `932dc4a`): report-only Stage 3A STEP feature report in `pipeline.run`, written to `rep['step_features']`.
+- PR #72 (`3b1d6b6`, merge `8c2a59c`): Stage 3B bounded monotonic localized deviation-driven face re-fit loop in `meshsolid/local_refit.py`, not wired into the pipeline.
+- PR #71 (`a8fbabf`, merge `834eee0`): Stage 3A verified-STEP feature and spline extractor with provenance tags in `meshsolid/step_feature_extract.py`.
+- PR #70 (`8a392e1`, merge `3a4b0a1`): Stage 2C four-part Universal Auto-Solid metrology gate harness with honest `not_done` status in `scripts/universal_auto_solid_gate.py`, which is not bundled in the Windows zip.
+- PR #69 (`f9a5d24`, merge `c53b5a4`): Stage 2B scatter trim tolerance, tight sew and quarantined <2% planar-triangle fallback in `meshsolid/sew_fallback.py`.
+- PR #68 (`49e3fda`, merge `f7b4e2f`): Stage 2A STEP read-back verification gate and bounded <0.01 mm micro-gap mend.
+- PR #67 (`6bd8e6a`, merge `7947e64`): Stage 1C bounded degree-3 B-splines and 1.02x area-slack ripple guard, with direct B-spline fits for unassigned components.
+- PR #66 (`b996e12`, `8679513`, merge `b8a4f8e`): Stage 1B 0.5° cardinal axis lock and RMS-guarded 1 mm grid snap.
+- PR #65 (`fa84d04`, merge `9392202`): Stage 1A scale-safe segmentation guards, seed pre-filtering, and telemetry.
+- PR #64 (`34542fd`, merge `410e774`): Step 0B raw-scan reference and structured ingest checks.
+- PR #63 (`26c9b56`, merge `b484e5e`): guard `retry_free_edges` against `None` in the `local_trim` retry loop.
+
+Universal Auto-Solid gates (RMS, ±0.05 mm share, payload, runtime, kept_as_triangles) were not measured on real scans in this cycle; W1/W2 add report-only telemetry (rep['step_features'], rep['sew_fallback_probe']) with no change to STEP output or CLI options.
+
+- `Params.crease_denoise` default remains `"off"`.
+
+### Shipped files
+
+- `meshsolid/freeform.py`
+- `meshsolid/local_refit.py`
+- `meshsolid/meshio.py`
+- `meshsolid/normalise.py`
+- `meshsolid/pipeline.py`
+- `meshsolid/segment.py`
+- `meshsolid/sew_fallback.py`
+- `meshsolid/snap.py`
+- `meshsolid/solid_check.py`
+- `meshsolid/step_feature_extract.py`
+
 # MeshSolid 2.1.1
 
 Revolve shoulder-chain and axis end-cap fix, plus the impeller surface slice already on main after 2.1.0.
