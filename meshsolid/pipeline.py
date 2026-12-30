@@ -1842,6 +1842,17 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                 if (retry_free_edges is not None and retry_free_edges >= 0
                         and (prev_free_edges is None or retry_free_edges < prev_free_edges)):
                     prev_free_edges = retry_free_edges
+    if pr.builder == "auto" and not special and b is not None and not b.ok:
+        # shared-edge fallback: build faces directly on mesh region boundaries before revolve/cell
+        from .build_shared import build_shared
+        try:
+            sb = build_shared(mesh, labels0, regions0, tol, volume_offset=voff)
+            sa = sb.to_json()
+        except Exception as ex:  # noqa: BLE001
+            sb, sa = None, {"method": "shared_edge", "ok": False, "reason": f"exception: {ex}"}
+        attempts.append(sa)
+        if sb is not None and sb.ok:
+            b, regions, labels = sb, regions0, labels0
     fill_faces = None
     if special and pr.builder == "auto":
         from .coaxial import realign_coaxial
