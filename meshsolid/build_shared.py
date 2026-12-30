@@ -50,6 +50,42 @@ class SharedBuildResult:
         return {k: v for k, v in self.__dict__.items() if k != "shape" and not k.startswith("debug_")}
 
 
+def _split_off_surface_faces(mesh, labels, regions, angle_deg=60.0):
+    """Unassign faces whose normal disagrees with their region's primitive normal.
+
+    Pipeline consolidation absorbs a region into a neighbour when its vertices fit the
+    neighbour's primitive. A planar cylinder end cap has all its vertices on the rim, so it
+    is absorbed into the cylinder even though the cap itself is flat. Such faces have a
+    normal about 90 deg from the cylinder normal. They are unassigned here and refitted as
+    their own patch regions by _fill_unassigned_patches.
+    """
+    from . import fit as F
+
+    labels = np.asarray(labels, dtype=int).copy()
+    C = np.asarray(mesh.triangles_center)
+    N = np.asarray(mesh.face_normals)
+    n_split = 0
+    for r in regions:
+        if r.primitive is None:
+            continue
+        fs = np.where(labels == r.id)[0]
+        if len(fs) == 0:
+            continue
+        try:
+            sn = np.asarray(F.surface_normal(r.primitive, C[fs]), dtype=float)
+        except Exception:  # noqa: BLE001  (unknown primitive: leave the region alone)
+            continue
+        if sn.shape != (len(fs), 3):
+            continue
+        cosang = np.abs(np.sum(sn * N[fs], axis=1))
+        bad = cosang < np.cos(np.radians(angle_deg))
+        # never empty a region
+        if bad.any() and int(bad.sum()) < len(fs):
+            labels[fs[bad]] = -1
+            n_split += int(bad.sum())
+    return labels, n_split
+
+
 def _fill_unassigned_patches(mesh, labels, regions, tol):
     """Fit small patch regions to any connected components of unassigned faces."""
     from .fit import fit_best, fit_plane, fit_torus
@@ -394,7 +430,8 @@ def build_shared(mesh, labels, regions, tol, volume_offset=0.0):
         res.seconds = time.time() - t0
         return res
 
-    labels1, regions1, n_patches = _fill_unassigned_patches(mesh, labels, regions, tol)
+    labels_s, n_split = _split_off_surface_faces(mesh, labels, regions)
+    labels1, regions1, n_patches = _fill_unassigned_patches(mesh, labels_s, regions, tol)
     res.n_patches_added = n_patches
     labels2, n_ears = _clip_needle_ears(mesh, labels1, regions1, tol)
     res.n_ears_clipped = n_ears
