@@ -86,6 +86,44 @@ def _split_off_surface_faces(mesh, labels, regions, angle_deg=60.0):
     return labels, n_split
 
 
+def _refit_planes_to_aligned_faces(mesh, labels, regions, min_frac=0.5):
+    """Refit plane regions using only faces whose normal matches the plane normal.
+
+    Segmentation can fold slightly tilted chamfer strips into a planar region. On
+    LIGHT_BRACKET the x=110 end plane (R30, rms 0.030 mm) was pulled about 0.0475 mm
+    inward by such strips, which cost about 0.09% of the volume. Faces whose normal is
+    within ~0.8 deg of the plane normal define the plane; the refit is used only when
+    they carry at least min_frac of the region's area and some other faces exist.
+    """
+    import copy
+    from . import fit as F
+
+    labels = np.asarray(labels, dtype=int)
+    V = np.asarray(mesh.vertices)
+    Fc = np.asarray(mesh.faces)
+    N = np.asarray(mesh.face_normals)
+    out = []
+    changed = []
+    for r in regions:
+        r2 = copy.copy(r)
+        if r.primitive is not None and r.primitive.kind == "plane":
+            fs = np.where(labels == r.id)[0]
+            if len(fs):
+                n = np.asarray(r.primitive.params["normal"], dtype=float)
+                n = n / max(float(np.linalg.norm(n)), 1e-12)
+                al = np.abs(N[fs] @ n) > 0.9999
+                w = np.asarray(mesh.area_faces)[fs]
+                if al.any() and (~al).any() and float(w[al].sum()) >= min_frac * float(w.sum()):
+                    P = V[np.unique(Fc[fs[al]])]
+                    if len(P) >= 3:
+                        q = F.fit_plane(P, np.tile(n, (len(P), 1)))
+                        if q is not None and float(q.rms) <= float(r.primitive.rms) + 1e-9:
+                            r2.primitive = q
+                            changed.append(int(r.id))
+        out.append(r2)
+    return out, changed
+
+
 def _fill_unassigned_patches(mesh, labels, regions, tol):
     """Fit small patch regions to any connected components of unassigned faces."""
     from .fit import fit_best, fit_plane, fit_torus
@@ -431,7 +469,8 @@ def build_shared(mesh, labels, regions, tol, volume_offset=0.0):
         return res
 
     labels_s, n_split = _split_off_surface_faces(mesh, labels, regions)
-    labels1, regions1, n_patches = _fill_unassigned_patches(mesh, labels_s, regions, tol)
+    regions_p, _planes_refit = _refit_planes_to_aligned_faces(mesh, labels_s, regions)
+    labels1, regions1, n_patches = _fill_unassigned_patches(mesh, labels_s, regions_p, tol)
     res.n_patches_added = n_patches
     labels2, n_ears = _clip_needle_ears(mesh, labels1, regions1, tol)
     res.n_ears_clipped = n_ears
