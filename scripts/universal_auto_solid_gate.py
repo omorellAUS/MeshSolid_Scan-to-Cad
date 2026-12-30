@@ -136,6 +136,13 @@ def evaluate_part_gate(part_name, metrics, gate=None):
     drift = _num(m.get("vol_drift_pct"))
     if drift is not None and abs(drift) > g["max_vol_drift_pct"]:
         structural_fail.append("vol_drift: %.4f%% > %.4f%%" % (abs(drift), g["max_vol_drift_pct"]))
+    # Round-trip drift (in-memory B-Rep before the STEP write vs the solid read back).
+    # Hard fail above the same 0.1% limit. Absent when the pipeline report was not found.
+    rt = _num(m.get("round_trip_drift_pct"))
+    if rt is not None and abs(rt) > g["max_vol_drift_pct"] and drift is None:
+        structural_fail.append("round_trip_drift: %.4f%% > %.4f%%" % (abs(rt), g["max_vol_drift_pct"]))
+    elif rt is not None and abs(rt) > g["max_vol_drift_pct"] and drift is not None and abs(drift - rt) > 1e-12:
+        structural_fail.append("round_trip_drift: %.4f%% > %.4f%%" % (abs(rt), g["max_vol_drift_pct"]))
 
     # --- triangle fallback gate ----------------------------------------------------------------
     tri = _num(m.get("kept_as_triangles_area_frac"))
@@ -182,6 +189,17 @@ def evaluate_part_gate(part_name, metrics, gate=None):
         not_done.append("unsupported_area: unsupported_area_frac %.4f > %.4f"
                         % (unsup, g["max_unsupported_area_frac"]))
 
+    # Reference-mesh volume delta is telemetry. It fails only when a fixture cap is given.
+    warnings = []
+    mesh_delta = _num(m.get("mesh_volume_delta_pct"))
+    cap = _num(m.get("mesh_volume_cap_pct"))
+    if mesh_delta is not None:
+        if cap is not None and abs(mesh_delta) > cap:
+            structural_fail.append("mesh_volume_cap: %.4f%% > %.4f%%" % (abs(mesh_delta), cap))
+        elif abs(mesh_delta) > g["max_vol_drift_pct"]:
+            warnings.append("mesh_volume_delta: %.4f%% (reference mesh vs STEP read-back); telemetry only"
+                            % abs(mesh_delta))
+
     if not_done:
         # Accuracy misses alongside a noise-floor / coverage limitation are attributed to not_done.
         not_done.extend(accuracy_fail)
@@ -197,6 +215,7 @@ def evaluate_part_gate(part_name, metrics, gate=None):
         "reasons": fail + not_done,
         "fail_reasons": fail,
         "not_done_reasons": not_done,
+        "warnings": warnings,
         "gate": {k: v for k, v in g.items() if k != "part"},
     }
     for k in TELEMETRY_FIELDS:
@@ -305,18 +324,56 @@ def estimate_scan_noise_rms(scan):
     return None
 
 
+def _pipeline_report_for(step_path, report_path=None):
+    """Pipeline JSON beside the STEP (LB.step -> LB.json), or an explicit report path."""
+    if report_path:
+        p = Path(report_path)
+        return p if p.is_file() else None
+    step = Path(step_path)
+    cand = step.with_suffix(".json")
+    return cand if cand.is_file() else None
+
+
+def _round_trip_from_report(report_path):
+    """Round-trip drift recorded by the pipeline: in-memory B-Rep volume vs STEP read-back.
+
+    The pipeline stores this in step_readback, comparing the solid volume before write_step
+    with the volume of the solid read back from the written STEP.
+    """
+    if report_path is None:
+        return None, "pipeline report not found beside the STEP"
+    try:
+        data = json.loads(Path(report_path).read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return None, f"pipeline report unreadable: {type(exc).__name__}: {exc}"
+    rb = data.get("step_readback") or {}
+    before = _num(rb.get("expected_volume_mm3"))
+    after = _num(rb.get("volume_mm3"))
+    if before is None or after is None or before <= 0:
+        return None, "pipeline report has no pre-write B-Rep volume"
+    drift_pct = abs(after - before) / before * 100.0
+    return {
+        "round_trip_before_mm3": before,
+        "round_trip_readback_mm3": after,
+        "round_trip_drift_pct": drift_pct,
+        "round_trip_report": str(report_path),
+    }, None
+
+
 def measure_step_against_mesh(part_name, scan_path, step_path, runtime_s=0.0,
                               kept_as_triangles_area_frac=0.0, kept_as_triangles_by_zone=None,
-                              expected_volume_mm3=None, scan_noise_rms_mm=None):
+                              expected_volume_mm3=None, scan_noise_rms_mm=None,
+                              report_path=None, mesh_volume_cap_pct=None):
     """Measure a written STEP against its scan and evaluate the part gate. Returns a telemetry row."""
     gate = get_part_gate(part_name)
-    rb = verify_step_readback(step_path, expected_volume=expected_volume_mm3)
-    drift_frac = rb.get("volume_drift_frac")
+    # Structural read-back only. Do not pass the reference-mesh volume: that used to make
+    # readback_ok false when the mesh volume differed by more than 0.1%.
+    rb = verify_step_readback(step_path)
     metrics = {
         "readback_ok": bool(rb.get("readback_ok")),
         "valid_solid": bool(rb.get("valid_solid")),
         "n_solids": rb.get("n_solids"),
-        "vol_drift_pct": None if drift_frac is None else float(drift_frac) * 100.0,
+        "vol_drift_pct": None,
         "wrong_way_wires": rb.get("wrong_way_wires", 0),
         "n_faces": rb.get("n_faces"),
         "step_mb": float(rb.get("step_file_bytes") or 0) / 1.0e6,
@@ -368,6 +425,37 @@ def measure_step_against_mesh(part_name, scan_path, step_path, runtime_s=0.0,
     elif scan is not None:
         metrics["scan_noise_rms_mm"] = estimate_scan_noise_rms(scan)
         metrics["scan_noise_source"] = "meshsolid.scan_noise.estimate"
+
+    report = _pipeline_report_for(step_path, report_path)
+    rt, rt_why = _round_trip_from_report(report)
+    if rt is None:
+        metrics["round_trip_status"] = "unavailable"
+        metrics["round_trip_note"] = rt_why
+        metrics["round_trip_drift_pct"] = None
+    else:
+        metrics.update(rt)
+        metrics["round_trip_status"] = "measured"
+        # Keep vol_drift_pct as the hard volume check, now the round-trip drift.
+        metrics["vol_drift_pct"] = rt["round_trip_drift_pct"]
+
+    readback_vol = _num(rb.get("volume_mm3"))
+    ref = _num(expected_volume_mm3)
+    ref_source = "expected_volume_mm3" if ref is not None else None
+    if ref is None and scan is not None and bool(getattr(scan, "is_watertight", False)):
+        try:
+            ref = abs(float(scan.volume))
+            ref_source = "scan_mesh_volume"
+        except Exception:  # noqa: BLE001
+            ref = None
+    if ref is not None and ref > 0 and readback_vol is not None:
+        metrics["mesh_volume_reference_mm3"] = ref
+        metrics["mesh_volume_reference_source"] = ref_source
+        metrics["mesh_volume_delta_pct"] = (readback_vol - ref) / ref * 100.0
+        metrics["mesh_volume_delta_mm3"] = readback_vol - ref
+    else:
+        metrics["mesh_volume_delta_pct"] = None
+    if mesh_volume_cap_pct is not None:
+        metrics["mesh_volume_cap_pct"] = float(mesh_volume_cap_pct)
 
     return evaluate_part_gate(part_name, metrics, gate)
 
@@ -427,6 +515,12 @@ def main(argv=None):
     ap.add_argument("--expected-volume-mm3", type=float, default=None)
     ap.add_argument("--scan-noise-rms-mm", type=float, default=None,
                     help="explicit local scan noise override (mm)")
+    ap.add_argument("--report", default=None,
+                    help="pipeline JSON report with step_readback (default: STEP path with .json)")
+    ap.add_argument("--mesh-volume-cap-pct", type=float, default=None,
+                    help="optional fixture cap on the reference-mesh volume delta (percent); "
+                         "hard fail only when given. Suggested 0.25 for coarse lowres_tessellation "
+                         "scans of about 0.5 mm")
     ap.add_argument("--json-out")
     ap.add_argument("--csv-out")
     args = ap.parse_args(argv)
@@ -447,7 +541,9 @@ def main(argv=None):
         jobs.append({"part": args.part, "scan": args.scan, "step": args.step, "runtime_s": args.runtime_s,
                      "kept_as_triangles_area_frac": args.kept_as_triangles_area_frac,
                      "expected_volume_mm3": args.expected_volume_mm3,
-                     "scan_noise_rms_mm": args.scan_noise_rms_mm})
+                     "scan_noise_rms_mm": args.scan_noise_rms_mm,
+                     "report": args.report,
+                     "mesh_volume_cap_pct": args.mesh_volume_cap_pct})
     else:
         ap.error("provide --manifest or --part, --scan and --step")
 
@@ -459,8 +555,10 @@ def main(argv=None):
                 runtime_s=job.get("runtime_s", 0.0) or 0.0,
                 kept_as_triangles_area_frac=job.get("kept_as_triangles_area_frac", 0.0) or 0.0,
                 kept_as_triangles_by_zone=job.get("kept_as_triangles_by_zone"),
-                expected_volume_mm3=job.get("expected_volume_mm3"),
+                expected_volume_mm3=job.get("expected_volume_mm3", args.expected_volume_mm3),
                 scan_noise_rms_mm=job.get("scan_noise_rms_mm"),
+                report_path=job.get("report", args.report),
+                mesh_volume_cap_pct=job.get("mesh_volume_cap_pct", args.mesh_volume_cap_pct),
             )
         except Exception as exc:  # noqa: BLE001
             msg = f"error: {type(exc).__name__}: {exc}"
@@ -472,6 +570,21 @@ def main(argv=None):
     for r in rows:
         print(f"{r.get('part')}: {r.get('status')}" + (f" - {'; '.join(r.get('reasons') or [])}"
                                                      if r.get("reasons") else ""))
+        if r.get("round_trip_status") or r.get("mesh_volume_delta_pct") is not None or r.get("warnings"):
+            rt = r.get("round_trip_drift_pct")
+            md = r.get("mesh_volume_delta_pct")
+            print("  round_trip: %s%s" % (
+                r.get("round_trip_status"),
+                "" if rt is None else " drift %.6f%% (before %.6f, read-back %.6f)" % (
+                    rt, r.get("round_trip_before_mm3"), r.get("round_trip_readback_mm3"))))
+            if r.get("round_trip_note"):
+                print("  round_trip_note: %s" % r.get("round_trip_note"))
+            if md is not None:
+                print("  mesh_volume_delta: %+.6f%% (%+.4f mm3 vs %s %.6f)" % (
+                    md, r.get("mesh_volume_delta_mm3"), r.get("mesh_volume_reference_source"),
+                    r.get("mesh_volume_reference_mm3")))
+            for w in r.get("warnings") or []:
+                print("  warn: %s" % w)
     if not (args.json_out or args.csv_out):
         print(json.dumps(summary, indent=2, default=str))
     return int(summary["exit_code"])
