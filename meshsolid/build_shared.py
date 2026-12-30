@@ -605,7 +605,9 @@ def build_shared(mesh, labels, regions, tol, volume_offset=0.0):
     # Build shared 3D edges
     edge_cache = {}
     n_curved = 0
-    chord_thresh = max(0.04, 0.9 * tol)
+    # stay well inside the pipeline limit max(2*tol, 0.01): a chord sag just under 0.04 mm
+    # (e.g. 0.039 mm on a cylinder end-cap circle) otherwise becomes the edge tolerance
+    chord_thresh = min(0.04, 0.5 * max(2.0 * tol, 0.01))
 
     def get_edge(va, vb, rid, o):
         nonlocal n_curved
