@@ -287,8 +287,10 @@ def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 
     curved_kinds = ("cylinder", "cone", "sphere", "torus")
     flat_spread_deg = min(4.0, sp.normal_deg * 0.25)
     for c in np.unique(lab):
-        if early_stop_reason is not None:
-            break
+        # the sliver streak is per sharp component: a streak of small fillets inside one smooth
+        # component must not skip later components (sharp-edged faces of the same part)
+        sliver_streak = 0
+        component_stop = False
         if sp.max_regions > 0 and len(prims) >= sp.max_regions:
             early_stop_reason = "max_regions"
             break
@@ -319,7 +321,7 @@ def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 
         allowed[comp] = True
         empty_rounds = 0
         for _ in range(sp.max_iters):
-            if early_stop_reason is not None:
+            if early_stop_reason == "max_regions" or component_stop:
                 break
             if t_stop is not None and _time.time() > t_stop:
                 budget_hit = True
@@ -393,6 +395,7 @@ def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 
                 sliver_streak = 0
             if sp.freeform_sliver_streak > 0 and sliver_streak >= sp.freeform_sliver_streak:
                 early_stop_reason = "freeform_diminishing_returns"
+                component_stop = True
                 break
     _relax(g, label, prims, sp)
     n_simpl, n_abs = _consolidate(g, label, prims, sp)
