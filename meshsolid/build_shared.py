@@ -640,7 +640,9 @@ def build_shared(mesh, labels, regions, tol, volume_offset=0.0):
                     p0 = pa * (1.0 - s) + pb * s
                     x = p0.copy()
                     for _ in range(15):
-                        x = (proj_pt(s1, sa1, x) + proj_pt(s2, sa2, x) + 0.02 * p0) / 2.02
+                        # plain alternating projection: a pull toward the chord p0 leaves the
+                        # samples inside a curved intersection (0.028 mm on a cap circle)
+                        x = 0.5 * (proj_pt(s1, sa1, x) + proj_pt(s2, sa2, x))
                     if float(np.linalg.norm(x - p0)) > max(0.35 * L, 0.5):
                         ok = False
                         break
