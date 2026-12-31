@@ -1,4 +1,4 @@
-"""Stage 2C: four-part Universal Auto-Solid metrology gate harness.
+"""Stage 2C: Universal Auto-Solid metrology gate harness.
 
 Evaluates a written STEP solid against its source scan for the four locked roadmap parts
 (LIGHT_BRACKET, STAGE3, x2b1941, shoe_last) and reports one of three honest statuses:
@@ -8,6 +8,10 @@ Evaluates a written STEP solid against its source scan for the four locked roadm
                  unsupported area; never reported as ``pass``.
 * ``fail``     - a measurable structural / validity / fallback / payload / runtime / accuracy miss.
 
+GENERIC profile: the CLI also accepts --part GENERIC for other prismatic mechanical parts.
+If --part is omitted or unknown, the CLI falls back to GENERIC and warns on stderr. The thresholds
+and caps are listed in GENERIC_DESCRIPTION and in --help.
+
 Reuses ``meshsolid.solid_check.verify_step_readback`` (STEP read-back), ``meshsolid.scan_noise.estimate``
 (local scan noise) and ``meshsolid.sew_fallback`` forbidden-zone rules (triangle fallback).
 """
@@ -16,6 +20,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -53,6 +58,34 @@ PART_GATES = {
 
 _PART_LOOKUP = {k.lower(): k for k in PART_GATES}
 
+# GENERIC is kept apart from the four locked roadmap profiles in PART_GATES.
+GENERIC_DESCRIPTION = """GENERIC profile (prismatic CAD bar):
+  - exactly 1 valid closed solid that passes STEP read-back;
+  - round-trip (STEP write to read-back) volume drift is a hard fail above 0.1%;
+    if the pipeline report has no round-trip data, round_trip_status is "unavailable" (as for the
+    locked profiles), so pass --report to check the drift;
+  - reference-mesh volume delta is warning/telemetry only, unless --mesh-volume-cap-pct is given;
+  - kept_as_triangles < 2% of area;
+  - runtime <= 300 s;
+  - RMS <= 0.030 mm and >= 95% of samples within +/-0.05 mm;
+  - scan noise > T/3 (T = 0.030 mm) or unsupported area > 5% gives not_done unless a hard gate fails;
+  - faces <= 400 (--max-faces) and STEP <= 15 MB (--max-step-mb).
+Caps rationale: the same limits as STAGE3, the largest capped locked profile. 400 faces is about
+4 times the LIGHT_BRACKET limit (100) and leaves room for multi-feature prismatic parts, while a
+faceted or shattered export still exceeds it. 15 MB (1 MB = 1,000,000 bytes) is 37.5 kB per face
+at 400 faces, close to the ~30 kB per face of LIGHT_BRACKET's budget (3 MB / 100 faces), and is
+the STAGE3 size budget. The caps are fixed rather than scaled by physical size, because face count
+and STEP size depend on feature count, not on dimensions. Raise them explicitly with the two
+override flags, which apply only to GENERIC (including fallback runs).
+Relative --scan, --step and --report paths are resolved against the current working directory
+(manifest paths are resolved against the manifest's directory)."""
+
+GENERIC_GATE = {
+    "max_rms_mm": 0.030, "min_within_005_pct": 95.0, "max_faces": 400, "max_step_mb": 15.0,
+    "max_runtime_s": 300.0, "max_tri_fallback_frac": 0.02, "max_vol_drift_pct": 0.1,
+    "max_unsupported_area_frac": 0.05,
+}
+
 TELEMETRY_FIELDS = (
     "readback_ok", "valid_solid", "n_solids", "vol_drift_pct", "wrong_way_wires", "n_faces", "step_mb",
     "runtime_s", "rms_mm", "p95_mm", "within_005_pct", "unsupported_area_frac", "scan_noise_rms_mm",
@@ -69,12 +102,37 @@ EXIT_PASS, EXIT_FAIL, EXIT_NOT_DONE = 0, 1, 2
 
 def get_part_gate(name):
     """Return a copy of the locked gate profile for ``name`` (case-insensitive)."""
+    if str(name).strip().lower() == "generic":
+        gate = dict(GENERIC_GATE)
+        gate["part"] = "GENERIC"
+        return gate
     key = _PART_LOOKUP.get(str(name).strip().lower())
     if key is None:
         raise KeyError(f"unknown part {name!r}; known parts: {', '.join(PART_GATES)}")
     gate = dict(PART_GATES[key])
     gate["part"] = key
     return gate
+
+
+def _absolute_path(path):
+    """Make a relative path absolute against the current directory; leave absolute paths as given."""
+    if path is None or path == "":
+        return path
+    if Path(path).is_absolute():
+        return path
+    return os.path.abspath(os.fspath(path))
+
+
+def _positive_override(kind):
+    def parse(text):
+        try:
+            value = kind(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"invalid value {text!r}") from None
+        if not np.isfinite(value) or value <= 0:
+            raise argparse.ArgumentTypeError("must be a finite number greater than 0")
+        return value
+    return parse
 
 
 def _num(v):
@@ -363,9 +421,16 @@ def _round_trip_from_report(report_path):
 def measure_step_against_mesh(part_name, scan_path, step_path, runtime_s=0.0,
                               kept_as_triangles_area_frac=0.0, kept_as_triangles_by_zone=None,
                               expected_volume_mm3=None, scan_noise_rms_mm=None,
-                              report_path=None, mesh_volume_cap_pct=None):
+                              report_path=None, mesh_volume_cap_pct=None, max_faces=None, max_step_mb=None):
     """Measure a written STEP against its scan and evaluate the part gate. Returns a telemetry row."""
     gate = get_part_gate(part_name)
+    if max_faces is not None or max_step_mb is not None:
+        if gate["part"] != "GENERIC":
+            raise ValueError("--max-faces and --max-step-mb apply only to the GENERIC profile")
+        if max_faces is not None:
+            gate["max_faces"] = int(max_faces)
+        if max_step_mb is not None:
+            gate["max_step_mb"] = float(max_step_mb)
     # Structural read-back only. Do not pass the reference-mesh volume: that used to make
     # readback_ok false when the mesh volume differed by more than 0.1%.
     rb = verify_step_readback(step_path)
@@ -504,10 +569,13 @@ def write_outputs(rows, json_out=None, csv_out=None):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Stage 2C Universal Auto-Solid metrology gate harness")
+    ap = argparse.ArgumentParser(description="Stage 2C Universal Auto-Solid metrology gate harness",
+                                 epilog=GENERIC_DESCRIPTION,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--manifest", help="JSON list of {part, scan, step, runtime_s?, kept_as_triangles_area_frac?, "
                                        "kept_as_triangles_by_zone?}")
-    ap.add_argument("--part")
+    ap.add_argument("--part", help="LIGHT_BRACKET, STAGE3, x2b1941, shoe_last or GENERIC; "
+                                   "omitted or unknown values fall back to GENERIC with a warning")
     ap.add_argument("--scan")
     ap.add_argument("--step")
     ap.add_argument("--runtime-s", type=float, default=0.0)
@@ -521,6 +589,10 @@ def main(argv=None):
                     help="optional fixture cap on the reference-mesh volume delta (percent); "
                          "hard fail only when given. Suggested 0.25 for coarse lowres_tessellation "
                          "scans of about 0.5 mm")
+    ap.add_argument("--max-faces", type=_positive_override(int), default=None,
+                    help="GENERIC only: override the maximum face count (default 400)")
+    ap.add_argument("--max-step-mb", type=_positive_override(float), default=None,
+                    help="GENERIC only: override the maximum STEP size in MB (default 15.0)")
     ap.add_argument("--json-out")
     ap.add_argument("--csv-out")
     args = ap.parse_args(argv)
@@ -536,22 +608,48 @@ def main(argv=None):
             for k in ("scan", "step"):
                 p = Path(job[k])
                 job[k] = str(p if p.is_absolute() else base / p)
+            # Reports in a manifest keep their previous base: the current working directory.
+            if job.get("report"):
+                job["report"] = _absolute_path(job["report"])
+            elif "report" not in job and args.report:
+                job["report"] = _absolute_path(args.report)
             jobs.append(job)
-    elif args.part and args.scan and args.step:
+    elif args.scan and args.step:
         jobs.append({"part": args.part, "scan": args.scan, "step": args.step, "runtime_s": args.runtime_s,
                      "kept_as_triangles_area_frac": args.kept_as_triangles_area_frac,
                      "expected_volume_mm3": args.expected_volume_mm3,
                      "scan_noise_rms_mm": args.scan_noise_rms_mm,
-                     "report": args.report,
+                     "report": _absolute_path(args.report),
                      "mesh_volume_cap_pct": args.mesh_volume_cap_pct})
+        jobs[-1]["scan"] = _absolute_path(args.scan)
+        jobs[-1]["step"] = _absolute_path(args.step)
     else:
-        ap.error("provide --manifest or --part, --scan and --step")
+        ap.error("provide --manifest or --scan and --step (with optional --part)")
+
+    overrides = {}
+    if args.max_faces is not None:
+        overrides["max_faces"] = args.max_faces
+    if args.max_step_mb is not None:
+        overrides["max_step_mb"] = args.max_step_mb
+    if overrides and any(str(j.get("part")).strip().lower() in _PART_LOOKUP for j in jobs):
+        ap.error("--max-faces and --max-step-mb apply only to the GENERIC profile; "
+                 "the locked part profiles cannot be overridden")
 
     rows = []
     for job in jobs:
+        requested = job.get("part")
+        normalized = str(requested).strip().lower()
+        fallback = normalized not in _PART_LOOKUP and normalized != "generic"
+        if fallback:
+            if requested is None or str(requested).strip() == "":
+                what = "--part omitted"
+            else:
+                what = f"unknown part {requested!r}"
+            print(f"WARNING: {what}; falling back to profile: GENERIC (fallback)", file=sys.stderr)
+        selected = "GENERIC" if fallback else requested
         try:
             row = measure_step_against_mesh(
-                job["part"], job["scan"], job["step"],
+                selected, job["scan"], job["step"],
                 runtime_s=job.get("runtime_s", 0.0) or 0.0,
                 kept_as_triangles_area_frac=job.get("kept_as_triangles_area_frac", 0.0) or 0.0,
                 kept_as_triangles_by_zone=job.get("kept_as_triangles_by_zone"),
@@ -559,14 +657,27 @@ def main(argv=None):
                 scan_noise_rms_mm=job.get("scan_noise_rms_mm"),
                 report_path=job.get("report", args.report),
                 mesh_volume_cap_pct=job.get("mesh_volume_cap_pct", args.mesh_volume_cap_pct),
+                **overrides,
             )
         except Exception as exc:  # noqa: BLE001
             msg = f"error: {type(exc).__name__}: {exc}"
-            row = {"part": job.get("part"), "status": "fail", "reasons": [msg],
+            row = {"part": selected if fallback else job.get("part"), "status": "fail", "reasons": [msg],
                    "fail_reasons": [msg], "not_done_reasons": []}
+        if fallback:
+            row["profile"] = "GENERIC (fallback)"
+            row["requested_part"] = requested
+        elif normalized == "generic":
+            row["profile"] = "GENERIC"
         rows.append(row)
 
-    summary = write_outputs(rows, args.json_out, args.csv_out)
+    has_generic = any("profile" in r for r in rows)
+    summary = write_outputs(rows, None if has_generic else args.json_out, args.csv_out)
+    if has_generic:
+        profiles = {r.get("profile", r.get("part")) for r in rows}
+        summary["profile"] = profiles.pop() if len(profiles) == 1 else "mixed"
+        if args.json_out:
+            Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.json_out).write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
     for r in rows:
         print(f"{r.get('part')}: {r.get('status')}" + (f" - {'; '.join(r.get('reasons') or [])}"
                                                      if r.get("reasons") else ""))
