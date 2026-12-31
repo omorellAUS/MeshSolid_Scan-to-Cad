@@ -480,6 +480,10 @@ def build_parser():
                     help="turned revolves the scan's axial section and is opt-in; a non-axisymmetric part falls back to auto. "
                          "prismatic plans sections and extrudes them, then uses auto if the part is not prismatic. "
                          "split_and_keep counts connected bodies, then uses auto. auto stays the default.")
+    ap.add_argument("--route", choices=["auto", "freeform", "analytic"], default="auto",
+                    help="pipeline routing: auto detects closed organic/doubly-curved bodies and routes them to "
+                         "the whole-body B-spline skin; freeform forces the organic skin; analytic forces the "
+                         "standard analytic path.")
     ap.add_argument("--rim-slots", choices=["auto", "on", "off"], default="auto",
                     help="flat-floored end-face pockets open to the rim: auto = cut each confident slot on non-impellers; on a recognised impeller auto does not cut (end-face features go through face_features)")
     ap.add_argument("--balance-cuts", choices=["auto", "on", "off"], default="auto",
@@ -549,7 +553,7 @@ def main(argv=None):
         meas[k] = float(v)
     # The parser must stay importable without the CAD kernel. The run loads it.
     from .pipeline import Params, run
-    p = Params(tol=a.tol, sharp_deg=a.sharp_deg, round_tol=a.round_tol, do_round=not a.no_round, max_tools=a.max_tools, builder=a.builder, split_bodies=not a.no_split_bodies,
+    p = Params(tol=a.tol, sharp_deg=a.sharp_deg, round_tol=a.round_tol, do_round=not a.no_round, max_tools=a.max_tools, builder=a.builder, route=a.route, split_bodies=not a.no_split_bodies,
                backface_ring=bool(a.backface_ring) or a.backface_ring_mm is not None,
                backface_ring_mm=a.backface_ring_mm,
                balance_cuts=a.balance_cuts, rim_slots=a.rim_slots, gears=a.gears, gear_build=a.gear_build,
