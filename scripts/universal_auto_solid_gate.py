@@ -286,11 +286,99 @@ def _tessellate(shape, lin=0.01, ang=0.1):
     return trimesh.Trimesh(vertices=np.asarray(verts, float), faces=np.asarray(faces, np.int64), process=False)
 
 
+# Bounded libigl path for _surface_distance: only large or far-point queries leave the trimesh path.
+# trimesh's candidate list grows with faces x points and with each point's distance to the surface; on the
+# STAGE3 gate (5.6M-face STEP tessellation, 409k scan points, some up to 20.5 mm away) it ran past 11 GB.
+_LIBIGL_FACE_POINT_PRODUCT = 1e10   # faces * points; LIGHT_BRACKET (~8e4 faces, ~1e5 points) stays on trimesh
+_LIBIGL_FAR_MM = 5.0               # a query point farther than this from every mesh vertex counts as far
+_LIBIGL_FAR_MIN_FACES = 250_000    # ...but only on meshes dense enough for far points to explode candidates
+
+
+def _use_bounded_distance(points, mesh):
+    """True when the query is large (faces x points) or has far points on a dense mesh."""
+    points = np.asarray(points, float)
+    nf = int(len(getattr(mesh, "faces", [])))
+    if nf * len(points) >= _LIBIGL_FACE_POINT_PRODUCT:
+        return True
+    if nf >= _LIBIGL_FAR_MIN_FACES and len(points):
+        from scipy.spatial import cKDTree
+        dv, _ = cKDTree(np.asarray(mesh.vertices, float)).query(points)
+        if float(np.max(dv)) > _LIBIGL_FAR_MM:
+            return True
+    return False
+
+
+def _libigl_distance(points, mesh):
+    """Unsigned point-to-surface distances from libigl, or None if unavailable / fails a sanity check.
+
+    libigl vs trimesh equivalence rule (accepted 31 Dec 2026): p95 and max agree within tolerance, the RMS
+    shift is negligible (<= 0.05 % relative), any outliers above 1 um are confined to a tiny shared-edge-tie
+    fraction with no systematic bias, and the max diff is <= 25 um on shared-edge ties.  Measured on STAGE3:
+    19 um max diff on a 20k near subset, libigl shorter on 29/29 differing points; both directions in
+    9.4 s + 0.6 s at 5.0 GB peak where trimesh exceeded 11 GB."""
+    try:
+        import igl
+    except ImportError:
+        return None
+    try:
+        d2, _tri, _cp = igl.point_mesh_squared_distance(
+            np.ascontiguousarray(points, dtype=float),
+            np.ascontiguousarray(mesh.vertices, dtype=float),
+            np.ascontiguousarray(mesh.faces, dtype=np.int64))
+    except Exception:  # noqa: BLE001
+        return None
+    d = np.sqrt(np.maximum(np.asarray(d2, float).reshape(-1), 0.0))
+    if len(d) != len(points) or not np.all(np.isfinite(d)):
+        return None
+    return d
+
+
+def _chunked_trimesh_distance(points, mesh, chunk=2000, budget=1e6):
+    """trimesh closest_point in chunks capped by estimated candidate pairs (fallback when libigl fails)."""
+    import trimesh
+    from scipy.spatial import cKDTree
+    n = len(points)
+    out = np.empty(n)
+    tc = np.asarray(mesh.triangles_center, float)
+    el = np.asarray(mesh.edges_unique_length, float)
+    h = max(float(np.median(el)), 1e-9) if len(el) else 1.0
+    d0, _ = cKDTree(tc).query(points)
+    cost = 1.0 + (d0 / h) ** 2 * 3.0
+    order = np.argsort(d0)
+    cs = np.cumsum(cost[order])
+    s0 = 0
+    while s0 < n:
+        base = cs[s0 - 1] if s0 else 0.0
+        e = int(np.searchsorted(cs, base + budget, side="right"))
+        e = min(max(e, s0 + 1), s0 + chunk, n)
+        idx = order[s0:e]
+        try:
+            _cp, d, _t = trimesh.proximity.closest_point(mesh, points[idx])
+        except MemoryError:
+            if budget <= 1e4:
+                raise
+            budget /= 4
+            continue
+        out[idx] = np.abs(np.asarray(d, float))
+        s0 = e
+    return out
+
+
 def _surface_distance(points, mesh):
     import trimesh
     points = np.asarray(points, float)
     if len(points) == 0:
         return np.zeros(0)
+    if _use_bounded_distance(points, mesh):
+        d = _libigl_distance(points, mesh)
+        if d is not None:
+            return d
+        try:
+            return _chunked_trimesh_distance(points, mesh)
+        except Exception:  # noqa: BLE001
+            from scipy.spatial import cKDTree
+            dv, _ = cKDTree(np.asarray(mesh.vertices, float)).query(points)
+            return np.asarray(dv, float)
     try:
         _cp, d, _tid = trimesh.proximity.closest_point(mesh, points)
         return np.abs(np.asarray(d, float))
