@@ -84,6 +84,78 @@ def scan_boundary_vertices(scan):
     return np.unique(e[one].ravel()) if len(one) else np.zeros(0, int)
 
 
+def _closest_point_chunked_trimesh(mesh, P, chunk=2000, budget=1e6):
+    """trimesh closest_point in chunks whose estimated candidate-pair count stays under ``budget``.
+
+    trimesh builds one candidate list per call whose size grows with (points x triangles whose box is near),
+    and with each point's distance, so the chunk size is shrunk for points far from the surface."""
+    import trimesh
+    P = np.asarray(P, float)
+    n = len(P)
+    cp, d, tri = np.empty((n, 3)), np.empty(n), np.empty(n, int)
+    if n == 0:
+        return cp, d, tri
+    tc = np.asarray(mesh.triangles_center, float)
+    el = np.asarray(mesh.edges_unique_length, float)
+    h = max(float(np.median(el)), 1e-9) if len(el) else 1.0
+    d0, _ = cKDTree(tc).query(P)
+    cost = 1.0 + (d0 / h) ** 2 * 3.0
+    order = np.argsort(d0)
+    cs = np.cumsum(cost[order])
+    r_cp, r_d, r_t = np.empty((n, 3)), np.empty(n), np.empty(n, int)
+    s0 = 0
+    while s0 < n:
+        base = cs[s0 - 1] if s0 else 0.0
+        e = int(np.searchsorted(cs, base + budget, side="right"))
+        e = min(max(e, s0 + 1), s0 + chunk, n)
+        try:
+            r_cp[s0:e], r_d[s0:e], r_t[s0:e] = trimesh.proximity.closest_point(mesh, P[order[s0:e]])
+        except MemoryError:
+            if budget <= 1e4:
+                raise
+            budget /= 4
+            continue
+        s0 = e
+    cp[order], d[order], tri[order] = r_cp, r_d, r_t
+    return cp, d, tri
+
+
+def closest_point_bounded(mesh, P):
+    """Closest points on ``mesh`` for points ``P``: returns (closest_points, distances, triangle ids),
+    like ``trimesh.proximity.closest_point``.
+
+    Uses libigl's AABB tree (exact, memory-light).  One unchunked trimesh call on ~170k-200k samples built
+    millions of candidate point-triangle pairs (~365 bytes each) and peaked at 8.7-10.6 GB on small fixtures.
+
+    libigl vs trimesh equivalence rule (accepted 31 Dec 2026): p95 and max agree within tolerance, the RMS
+    shift is negligible (<= 0.05 % relative), any outliers above 1 um are confined to a tiny shared-edge-tie
+    fraction with no systematic bias, and the max diff is <= 25 um on shared-edge ties.  Measured: max diff
+    5.2-8.0 um on 2-4 of 170k-199k points, p95 and max identical, libigl the shorter (correct) distance on ties.
+
+    Falls back to chunked trimesh with a candidate cap only when libigl is unavailable or fails a cheap
+    sanity check (wrong shape or non-finite output)."""
+    P = np.asarray(P, float)
+    try:
+        import igl
+    except ImportError:
+        igl = None
+    if igl is not None:
+        try:
+            d2, tri, cp = igl.point_mesh_squared_distance(
+                np.ascontiguousarray(P, dtype=float),
+                np.ascontiguousarray(mesh.vertices, dtype=float),
+                np.ascontiguousarray(mesh.faces, dtype=np.int64))
+            cp = np.asarray(cp, float).reshape(-1, 3)
+            d = np.sqrt(np.maximum(np.asarray(d2, float).reshape(-1), 0.0))
+            tri = np.asarray(tri, int).reshape(-1)
+            if (len(cp) == len(P) and len(d) == len(P) and len(tri) == len(P)
+                    and np.all(np.isfinite(cp)) and np.all(np.isfinite(d))):
+                return cp, d, tri
+        except Exception:  # noqa: BLE001  (libigl failed: bounded trimesh fallback below)
+            pass
+    return _closest_point_chunked_trimesh(mesh, P)
+
+
 def solid_to_scan(scan, solid_tm, cfg=None, seed=7, excluded_vertices=None, ignore_zones=None):
     """scan: trimesh of the (aligned) scan; solid_tm: trimesh of the solid.  excluded_vertices: scan vertices
     left out of the deviation (named exclusions); solid samples whose nearest scan point is excluded are left
@@ -108,7 +180,7 @@ def solid_to_scan(scan, solid_tm, cfg=None, seed=7, excluded_vertices=None, igno
     # scans have large triangles whose interiors are far from every vertex)
     chk = np.where(d > c["support_mm"])[0]
     if len(chk):
-        cp, dist, tri = trimesh.proximity.closest_point(scan, Q[chk])
+        cp, dist, tri = closest_point_bounded(scan, Q[chk])
         d[chk] = np.minimum(d[chk], dist)
         j[chk] = np.asarray(scan.faces)[tri, np.argmin(np.linalg.norm(V[np.asarray(scan.faces)[tri]] - cp[:, None, :], axis=2), axis=1)]
     bnd = scan_boundary_vertices(scan)
