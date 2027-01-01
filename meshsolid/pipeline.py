@@ -101,6 +101,7 @@ class Params:
     bearing_build: str = "full"  # full (the scanned shape) | envelope (also write <out>.envelope.step: catalogue d x D x B ring)
     notes: tuple = ()            # free-text notes copied into the report (e.g. unscanned features)
     builder: str = "auto"        # auto (2.5D extrusion, local trim, revolve, cell fallback) | extrude | local | revolve | cell
+    route: str = "auto"          # auto | freeform | analytic (organic/freeform whole-body B-spline skin routing)
     split_bodies: bool = True    # multi-body STL: build each connected body on its own, multi-body STEP
     cell_fallback_max: int = 30  # use the cell fallback only for small surface counts
     seed: int = 0
@@ -1290,7 +1291,14 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
     # section loft first. Acceptance uses the accuracy-class gates (machined vs printed).
     # On failure, fall through to the existing prismatic/freeform path so machined and
     # scan regressions stay identical.
-    if faceted and fst.get("cad_tessellation"):
+    from .organic_skin import should_route_organic as _should_route_organic
+    _route_mode = getattr(pr, "route", "auto")
+    if _route_mode == "auto" and pr.builder != "auto":
+        _organic_routed, _organic_route_info = False, {"route_mode": "auto", "reason": f"explicit_builder:{pr.builder}"}
+    else:
+        _organic_routed, _organic_route_info = _should_route_organic(mesh, _route_mode)
+    rep["stages"]["organic_route"] = _organic_route_info
+    if faceted and fst.get("cad_tessellation") and not _organic_routed:
         _stage(rep, "loft_skin")
         t_loft = time.time()
         loft_info = {"tried": True, "accepted": False}
@@ -1380,7 +1388,7 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
         loft_info["fallback"] = "prismatic_freeform"
         rep["stages"]["loft_skin"] = loft_info
 
-    if pr.impeller != "off":
+    if pr.impeller != "off" and getattr(pr, "route", "auto") != "freeform":
         _stage(rep, "impeller_probe")
         from . import impeller as I
         tp = time.time()
@@ -1471,6 +1479,84 @@ def _run_core(input_path, out_step, report_path, pr, deviation_ply, preview_png,
                         fell_through_to="none (Part type Impeller)" if pr.impeller == "on" else "gear / screw / prismatic")
             if pr.impeller == "on":
                 return _impeller_required_failure(rep, report_path, t0, mesh, why)
+
+    if _organic_routed:
+        _stage(rep, "build")
+        from .organic_skin import build_organic_skin as _build_organic_skin
+        ores = _build_organic_skin(mesh)
+        rep["stages"]["build"] = {
+            "method": ores.method,
+            "ok": bool(ores.ok),
+            "reason": ores.reason,
+        } | dict(ores.info or {})
+        if not ores.ok or ores.shape is None:
+            rep["status"] = "failed"
+            rep["end_reason"] = "builder_failed"
+            rep["failure_detail"] = {"stage": "build", "builder": "organic_skin",
+                                     "reason": str(ores.reason or "organic skin build failed")}
+            rep["failure"] = f"organic freeform skin failed ({ores.reason or 'unknown'}). No STEP written."
+            rep["seconds"] = time.time() - t0
+            _stage(rep, "done")
+            if report_path:
+                _save_report(rep, report_path)
+            return rep, None, mesh, [], np.zeros(len(mesh.faces), int)
+
+        _stage(rep, "deviation")
+        ts_dev = time.time()
+        _org_labels = np.zeros(len(mesh.faces), int)
+        _org_dkw = {"lin": 0.02, "ang": 0.15}
+        dev, _prd, dv, _fdev, _sm = _deviation(mesh, ores.shape, _org_labels, **_org_dkw)
+        rep["deviation"] = dev | {"seconds": time.time() - ts_dev}
+        vd = dev["mesh_vertices_to_solid"]
+        s2m = dev["solid_to_mesh"]
+        from .accuracy import apply_auto_selection
+        accept_rms, accept_p95 = apply_auto_selection(
+            rep, pr.accuracy, vd.get("rms"), vd.get("p95"), accept_rms, accept_p95,
+            explicit_rms=pr.accept_rms, explicit_p95=pr.accept_p95, tol=tol)
+        _org_sag = float((fst or {}).get("sag_p90") or 0.0)
+        lim_s2m = accept_p95 + _org_sag
+        accepted = vd["rms"] <= accept_rms and vd["p95"] <= accept_p95 and s2m["p95"] <= lim_s2m
+        rep["deviation"]["acceptance"] = {
+            "basis": "organic whole-body B-spline skin; accuracy-class gates",
+            "rms_limit": float(accept_rms), "p95_limit": float(accept_p95),
+            "solid_to_mesh_p95_limit": float(lim_s2m),
+            "passed": bool(accepted),
+            "accuracy": (rep.get("accuracy") or {}).get("class"),
+        }
+        _, dv, ply_mesh = _full_resolution_gate(mesh, ores.shape, rep["deviation"], dv, _org_dkw)
+        if deviation_ply and dv is not None:
+            vmax = save_deviation_ply(ply_mesh, dv, deviation_ply)
+            rep["deviation_map"] = {"path": str(deviation_ply), "color_range_mm": [-vmax, vmax]}
+        if accepted and out_step:
+            write_step(ores.shape, out_step)
+            rep["step"] = str(out_step)
+            try:
+                from .solid_check import verify_step_readback
+                from .occ_util import volume as _rb_volume
+                _expected_vol = abs(float(_rb_volume(ores.shape)))
+                _mesh_vol = abs(float(mesh.volume)) if getattr(mesh, "is_watertight", False) else None
+                _rb = verify_step_readback(out_step, expected_volume=_expected_vol or _mesh_vol)
+                if _mesh_vol is not None:
+                    _rb["mesh_volume_mm3"] = _mesh_vol
+                rep["step_readback"] = _rb
+            except Exception as _rb_ex:  # noqa: BLE001
+                rep["step_readback"] = {"readback_ok": False, "read_error": f"{type(_rb_ex).__name__}: {_rb_ex}"}
+            _report_step_features(rep, out_step)
+            rep["status"] = "ok"
+            rep["end_reason"] = "ok"
+        elif not accepted:
+            rep["status"] = "failed"
+            rep["end_reason"] = "rejected_by_gate"
+            rep["failure"] = ("organic skin solid is valid but deviates from the mesh beyond acceptance limits; "
+                              "STEP not written")
+        else:
+            rep["status"] = "ok_no_output"
+            rep["end_reason"] = "ok"
+        rep["seconds"] = time.time() - t0
+        _stage(rep, "done")
+        if report_path:
+            _save_report(rep, report_path)
+        return rep, (ores.shape if accepted else None), mesh, [], _org_labels
 
     # gear / screw rotor recognition works on the mesh alone, so it runs before segmentation; a screw
     # rotor's helicoid flanks are then left out of segmentation (they are modelled by the sweep)
