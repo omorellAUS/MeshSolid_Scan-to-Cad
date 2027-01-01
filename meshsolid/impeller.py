@@ -1220,6 +1220,8 @@ def _regularize_blade_side_grid(
     lambda_v: float = 1e-6,
     lambda_uv: float = 1e-7,
     max_drift_mm: float | None = 0.04,
+    u_eval=None,
+    v_eval=None,
 ):
     """Damp high-frequency chordwise/spanwise vane ripples on a (nu, nv, 3) blade side grid
     strictly via impeller_param_fit.fit_regularized_blade_bspline (continuous second-derivative
@@ -1251,6 +1253,7 @@ def _regularize_blade_side_grid(
 
     UU, VV = np.meshgrid(u_grid, v_grid, indexing="ij")
     G_reg = np.empty_like(G_arr)
+    bs_models = []
     rev_before = 0
     rev_after = 0
     rms_d2u_before_sq = 0.0
@@ -1271,6 +1274,7 @@ def _regularize_blade_side_grid(
             lambda_v=lambda_v,
             lambda_uv=lambda_uv,
         )
+        bs_models.append(bs)
         G_reg[:, :, k] = bs.evaluate_grid(u_grid, v_grid)
         ra, _, rma = _curvature_comb_metrics(G_reg[:, :, k], u_grid)
         rev_after += int(ra)
@@ -1301,79 +1305,145 @@ def _regularize_blade_side_grid(
         diag["regularized"] = False
         diag["reason"] = "fit_rms_exceeded_max_drift"
         return G_arr.copy(), diag
+    if u_eval is not None or v_eval is not None:
+        ue = u_grid if u_eval is None else np.clip(np.asarray(u_eval, dtype=float), 0.0, 1.0)
+        ve = v_grid if v_eval is None else np.clip(np.asarray(v_eval, dtype=float), 0.0, 1.0)
+        G_ev = np.empty((len(ue), len(ve), 3), dtype=float)
+        for k, bs in enumerate(bs_models):
+            G_ev[:, :, k] = bs.evaluate_grid(ue, ve)
+        return G_ev, diag
     return G_reg, diag
+
+
+def _apply_le_round_and_thickness_cyl(g_p, g_m, frame, z_le, le_rho, le_apply, t_floor):
+    """Apply the analytical leading-edge round offset and thickness floor in cylindrical
+    coordinates around frame so meridional (R, Z) monotonicity is preserved without folds."""
+    Qp = np.asarray(g_p, dtype=float) - frame.a0
+    Qm = np.asarray(g_m, dtype=float) - frame.a0
+    zp, xp, yp = Qp @ frame.u, Qp @ frame.e1, Qp @ frame.e2
+    zm, xm, ym = Qm @ frame.u, Qm @ frame.e1, Qm @ frame.e2
+    rp, thp = np.hypot(xp, yp), np.arctan2(yp, xp)
+    rm, thm = np.hypot(xm, ym), np.arctan2(ym, xm)
+    if le_apply and le_rho:
+        thp = thp + _le_round_offset(z_le - zp, le_rho) / np.maximum(rp, 1e-6)
+        thm = thm - _le_round_offset(z_le - zm, le_rho) / np.maximum(rm, 1e-6)
+    dth = (thp - thm + np.pi) % (2.0 * np.pi) - np.pi
+    rmid = np.maximum(0.5 * (rp + rm), 1e-6)
+    thin = (dth * rmid) < float(t_floor)
+    if thin.any():
+        th_mid = thm + 0.5 * dth
+        half = 0.5 * float(t_floor) / rmid
+        thp = np.where(thin, th_mid + half, thp)
+        thm = np.where(thin, th_mid - half, thm)
+    out_p = frame.world(rp.ravel(), thp.ravel(), zp.ravel()).reshape(g_p.shape)
+    out_m = frame.world(rm.ravel(), thm.ravel(), zm.ravel()).reshape(g_m.shape)
+    return out_p, out_m, thin
 
 
 def blade_slab(spec: Spec, pr=(-0.05, 1.05), vr=(-0.15, 1.10), n=(61, 31), le_rho=None, le_apply=True,
                surf_tol=2e-3, regularize=True, reg_info=None):
     """Closed solid between the two fitted side surfaces, extended past LE, TE, tip and into the hub
     (trimmed later).  The four closing faces are ruled between the side surfaces' boundary curves."""
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_Sewing, BRepBuilderAPI_MakeSolid
-    from OCP.BRepFill import BRepFill
-    from OCP.TopoDS import TopoDS
-    from OCP.ShapeFix import ShapeFix_Solid
     F = spec.frame; mm = spec.mermap()
-    pn = np.linspace(*pr, n[0])
+    pn_base = np.linspace(*pr, n[0])
+    vn = np.linspace(*vr, n[1])
+    pn = pn_base
     if le_rho:
         # LE round built into the side sheets: extra p rows through the round (depth -0.3 .. 1.5 rho)
         pv = np.linspace(0, 1, 9)
         _, z0 = mm.rz(np.zeros(9), pv); _, z1 = mm.rz(np.full(9, 0.01), pv)
         dzdp = float(np.median((z0 - z1) / 0.01))                      # depth per unit p at the LE
         extra = np.linspace(-0.3, 1.5, 19) * le_rho / max(dzdp, 1e-6)
-        pn = np.unique(np.r_[pn[np.min(np.abs(pn[:, None] - extra[None, :]), 1) > 0.3 * (extra[1] - extra[0])], extra])
-    n = (len(pn), n[1])
-    P, V = np.meshgrid(pn, np.linspace(*vr, n[1]), indexing="ij")
-    R, Z = mm.rz(P.ravel(), V.ravel())
-    thc = spec.camber(P.ravel(), V.ravel())
-    tp = spec.sides[1](P.ravel(), V.ravel()); tm = spec.sides[-1](P.ravel(), V.ravel())
-    if _grid_folds(F.world(R, thc + tp, Z).reshape(n[0], n[1], 3)) or _grid_folds(F.world(R, thc + tm, Z).reshape(n[0], n[1], 3)):
-        # a fold (the point rows backtrack) is never real geometry: it comes from the noisy edge
-        # derivative used to continue the fits past the tip; continue them from v = 0.9 with a secant
-        # slope smoothed along p instead (only done when a fold is found, so clean grids are unchanged)
-        thc, tp, tm = (_tip_continuation(fn, P, V) for fn in (spec.camber, spec.sides[1], spec.sides[-1]))
-    if le_rho and le_apply:
-        g = _le_round_offset(spec.z_le - Z, le_rho) / R                # angle, <= 0
-        tp = tp + g; tm = tm - g
-    # the extensions beyond the data (tip, LE/TE overhang) are linear and can make the two sides cross;
-    # keep at least 30% of the in-data median thickness (those parts are trimmed away anyway)
-    inside = (P.ravel() >= 0) & (P.ravel() <= 1) & (V.ravel() >= 0) & (V.ravel() <= 1)
-    t_min = 0.3 * float(np.median(((tp - tm) * R)[inside]))
-    short = (tp - tm) * R < t_min
-    if short.any():
-        mid = 0.5 * (tp + tm); half = 0.5 * t_min / R
-        tp = np.where(short, mid + half, tp); tm = np.where(short, mid - half, tm)
-    grids = {}
-    for sg, off in ((1, tp), (-1, tm)):
-        grids[sg] = F.world(R, thc + off, Z).reshape(n[0], n[1], 3)
-    if regularize and not (le_rho and le_apply):
+        pn = np.unique(np.r_[pn_base[np.min(np.abs(pn_base[:, None] - extra[None, :]), 1) > 0.3 * (extra[1] - extra[0])], extra])
+
+    def _eval_raw_grids(p_arr, apply_le):
+        P_, V_ = np.meshgrid(p_arr, vn, indexing="ij")
+        R_, Z_ = mm.rz(P_.ravel(), V_.ravel())
+        thc_ = spec.camber(P_.ravel(), V_.ravel())
+        tp_ = spec.sides[1](P_.ravel(), V_.ravel()); tm_ = spec.sides[-1](P_.ravel(), V_.ravel())
+        shp = (len(p_arr), len(vn), 3)
+        if _grid_folds(F.world(R_, thc_ + tp_, Z_).reshape(shp)) or _grid_folds(F.world(R_, thc_ + tm_, Z_).reshape(shp)):
+            # a fold (the point rows backtrack) is never real geometry: it comes from the noisy edge
+            # derivative used to continue the fits past the tip; continue them from v = 0.9 with a secant
+            # slope smoothed along p instead (only done when a fold is found, so clean grids are unchanged)
+            thc_, tp_, tm_ = (_tip_continuation(fn, P_, V_) for fn in (spec.camber, spec.sides[1], spec.sides[-1]))
+        if apply_le and le_rho:
+            g_ = _le_round_offset(spec.z_le - Z_, le_rho) / R_          # angle, <= 0
+            tp_ = tp_ + g_; tm_ = tm_ - g_
+        # the extensions beyond the data (tip, LE/TE overhang) are linear and can make the two sides cross;
+        # keep at least 30% of the in-data median thickness (those parts are trimmed away anyway)
+        inside_ = (P_.ravel() >= 0) & (P_.ravel() <= 1) & (V_.ravel() >= 0) & (V_.ravel() <= 1)
+        t_min_ = 0.3 * float(np.median(((tp_ - tm_) * R_)[inside_]))
+        short_ = (tp_ - tm_) * R_ < t_min_
+        if short_.any():
+            mid_ = 0.5 * (tp_ + tm_); half_ = 0.5 * t_min_ / R_
+            tp_ = np.where(short_, mid_ + half_, tp_); tm_ = np.where(short_, mid_ - half_, tm_)
+        return {
+            1: F.world(R_, thc_ + tp_, Z_).reshape(shp),
+            -1: F.world(R_, thc_ + tm_, Z_).reshape(shp),
+        }, t_min_
+
+    grids, t_min = _eval_raw_grids(pn, apply_le=bool(le_rho and le_apply))
+    if regularize:
         max_drift = max(0.04, 20.0 * float(surf_tol))
-        raw_p, raw_m = grids[1].copy(), grids[-1].copy()
-        g_p, diag_p = _regularize_blade_side_grid(raw_p, max_drift_mm=max_drift)
-        g_m, diag_m = _regularize_blade_side_grid(raw_m, max_drift_mm=max_drift)
-        # Preserve the t_min thickness floor without folding if regularization pulls sides together
-        sep = g_p - g_m
-        dist = np.linalg.norm(sep, axis=-1)
-        thin = dist < t_min
-        if thin.any():
-            raw_sep = raw_p - raw_m
-            raw_norm = np.maximum(np.linalg.norm(raw_sep, axis=-1, keepdims=True), 1e-12)
-            udir = raw_sep / raw_norm
-            mid = 0.5 * (g_p + g_m)
-            g_p = np.where(thin[:, :, None], mid + 0.5 * t_min * udir, g_p)
-            g_m = np.where(thin[:, :, None], mid - 0.5 * t_min * udir, g_m)
-        if _grid_folds(g_p) == 0 and _grid_folds(g_m) == 0:
-            grids[1], grids[-1] = g_p, g_m
-            applied = bool(diag_p["regularized"] or diag_m["regularized"])
+        if le_rho:
+            # Fit curvature-regularized B-spline on the uniform base grid (without LE-row clustering
+            # bias or the sharp LE round offset), then evaluate onto the LE-refined p grid and apply
+            # the analytical LE round offset in cylindrical coordinates.
+            base_grids, t_min_base = _eval_raw_grids(pn_base, apply_le=False)
+            u_eval = (pn - pn_base[0]) / max(pn_base[-1] - pn_base[0], 1e-12)
+            raw_p_eval, raw_m_eval = grids[1].copy(), grids[-1].copy()
+            g_p, diag_p = _regularize_blade_side_grid(base_grids[1], max_drift_mm=max_drift, u_eval=u_eval)
+            g_m, diag_m = _regularize_blade_side_grid(base_grids[-1], max_drift_mm=max_drift, u_eval=u_eval)
+            if not (diag_p["regularized"] and diag_m["regularized"]):
+                applied = False
+                thin = np.zeros(grids[1].shape[:2], dtype=bool)
+            else:
+                base_clean = (_grid_folds(g_p) == 0 and _grid_folds(g_m) == 0)
+                t_floor = min(t_min, t_min_base)
+                g_p, g_m, thin = _apply_le_round_and_thickness_cyl(
+                    g_p, g_m, F, spec.z_le, le_rho, le_apply, t_floor
+                )
+                in_p = pn >= 0.0
+                in_clean = (_grid_folds(g_p[in_p]) == 0 and _grid_folds(g_m[in_p]) == 0) if int(in_p.sum()) >= 3 else True
+                if base_clean and in_clean:
+                    grids[1], grids[-1] = g_p, g_m
+                    applied = True
+                else:
+                    applied = False
+                    diag_p["regularized"] = False
+                    diag_p["reason"] = "post_thickness_fold_revert"
+                    diag_m["regularized"] = False
+                    diag_m["reason"] = "post_thickness_fold_revert"
         else:
-            applied = False
-            diag_p["regularized"] = False
-            diag_p["reason"] = "post_thickness_fold_revert"
-            diag_m["regularized"] = False
-            diag_m["reason"] = "post_thickness_fold_revert"
+            raw_p, raw_m = grids[1].copy(), grids[-1].copy()
+            g_p, diag_p = _regularize_blade_side_grid(raw_p, max_drift_mm=max_drift)
+            g_m, diag_m = _regularize_blade_side_grid(raw_m, max_drift_mm=max_drift)
+            # Preserve the t_min thickness floor without folding if regularization pulls sides together
+            sep = g_p - g_m
+            dist = np.linalg.norm(sep, axis=-1)
+            thin = dist < t_min
+            if thin.any():
+                raw_sep = raw_p - raw_m
+                raw_norm = np.maximum(np.linalg.norm(raw_sep, axis=-1, keepdims=True), 1e-12)
+                udir = raw_sep / raw_norm
+                mid = 0.5 * (g_p + g_m)
+                g_p = np.where(thin[:, :, None], mid + 0.5 * t_min * udir, g_p)
+                g_m = np.where(thin[:, :, None], mid - 0.5 * t_min * udir, g_m)
+            if _grid_folds(g_p) == 0 and _grid_folds(g_m) == 0:
+                grids[1], grids[-1] = g_p, g_m
+                applied = bool(diag_p["regularized"] or diag_m["regularized"])
+            else:
+                applied = False
+                diag_p["regularized"] = False
+                diag_p["reason"] = "post_thickness_fold_revert"
+                diag_m["regularized"] = False
+                diag_m["reason"] = "post_thickness_fold_revert"
         if reg_info is not None:
             reg_info.update({
                 "enabled": True,
                 "regularized": applied,
+                "le_round_applied": bool(le_rho and le_apply),
                 "smoothing_applied": False,
                 "max_drift_mm": round(max_drift, 6),
                 "t_min_mm": round(float(t_min), 6),
@@ -1392,13 +1462,18 @@ def blade_slab(spec: Spec, pr=(-0.05, 1.05), vr=(-0.15, 1.10), n=(61, 31), le_rh
         reg_info.update({
             "enabled": bool(regularize),
             "regularized": False,
+            "le_round_applied": bool(le_rho and le_apply),
             "smoothing_applied": False,
-            "reason": "skipped_for_le_sheet_round" if (le_rho and le_apply) else "disabled",
+            "reason": "disabled",
         })
-    return _slab_from_grids(grids[1], grids[-1], surf_tol), grids
+    slab_meta = {} if reg_info is not None else None
+    sol = _slab_from_grids(grids[1], grids[-1], surf_tol, meta=slab_meta)
+    if reg_info is not None and slab_meta:
+        reg_info["surface_poles"] = slab_meta
+    return sol, grids
 
 
-def _slab_from_grids(gA, gB, surf_tol=2e-3):
+def _slab_from_grids(gA, gB, surf_tol=2e-3, meta=None):
     """Closed solid between two (nu, nv, 3) point grids: two B-spline sheets and four ruled closing faces
     between their boundary iso-curves, sewn; oriented so that infinity is outside."""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_Sewing, BRepBuilderAPI_MakeSolid
@@ -1407,6 +1482,9 @@ def _slab_from_grids(gA, gB, surf_tol=2e-3):
     from OCP.ShapeFix import ShapeFix_Solid
     grids = {1: gA, -1: gB}
     surfs = {sg: _bspline_surface(grids[sg], tol=surf_tol) for sg in grids}
+    if meta is not None:
+        meta["plus"] = [int(surfs[1].NbUPoles()), int(surfs[1].NbVPoles())]
+        meta["minus"] = [int(surfs[-1].NbUPoles()), int(surfs[-1].NbVPoles())]
     faces = [BRepBuilderAPI_MakeFace(surfs[sg], 1e-6).Face() for sg in (1, -1)]
     # closing faces: ruled between the two surfaces' own boundary iso-curves (exactly their face edges)
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
@@ -1768,7 +1846,8 @@ def _blade(spec, env, rb, le_round=True, log=print, surf_tol=2e-3):
                 return None
             try:
                 v_sharp = U_volume(_blade_trim_common(blade_slab(spec, le_rho=f_ * rho, le_apply=False, surf_tol=surf_tol)[0], env, log, "le_round"))
-                slab_r, _ = blade_slab(spec, le_rho=f_ * rho, surf_tol=surf_tol)
+                reg_info_r = {}
+                slab_r, _ = blade_slab(spec, le_rho=f_ * rho, surf_tol=surf_tol, reg_info=reg_info_r)
                 b_ = _blade_trim_common(slab_r, env, log, "le_round")
                 ok = (not b_.IsNull()) and _BA(slab_r).IsValid() and _BA(b_).IsValid() and 0.95 * v_sharp < U_volume(b_) < v_sharp
             except Exception as ex_:  # noqa: BLE001
@@ -1781,7 +1860,7 @@ def _blade(spec, env, rb, le_round=True, log=print, surf_tol=2e-3):
                              "volume": U_volume(b_) if b_ is not None and not b_.IsNull() else None, "volume_sharp": v_sharp})
             if ok:
                 log(f"[impeller] LE round r={f_ * rho:.3f} built into the side sheets")
-                return b_, sv | {"rho": f_ * rho, "ok": True, "method": "sheet_round", "rho_estimated": rho, "attempts": attempts}
+                return b_, (sv | {"blade_regularization": reg_info_r}) | {"rho": f_ * rho, "ok": True, "method": "sheet_round", "rho_estimated": rho, "attempts": attempts}
         return None
 
     def per_edge():
