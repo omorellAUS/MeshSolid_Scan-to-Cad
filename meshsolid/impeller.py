@@ -2240,6 +2240,195 @@ def _fillet_hub_nose_cone_seam(shape, F: Frame, spec: Spec, *, radius_mm: float 
     }
 
 
+
+def _simplify_boundary_curves(shape, tol=1e-3, min_poles=20, max_seg=200, log=lambda *a: None):
+    """Approximate overly dense B-spline 3D edge curves and 2D pcurves to a bounded tolerance
+    without modifying any face surface geometry. Rolls back cleanly if validity or closure regresses."""
+    import time
+    from OCP.BRep import BRep_Builder, BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Curve2d, BRepAdaptor_Surface
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.BRepLib import BRepLib
+    from OCP.Geom import Geom_TrimmedCurve
+    from OCP.Geom2d import Geom2d_TrimmedCurve
+    from OCP.Geom2dConvert import Geom2dConvert_ApproxCurve
+    from OCP.GeomAbs import GeomAbs_BSplineCurve, GeomAbs_C2
+    from OCP.GeomConvert import GeomConvert_ApproxCurve
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SOLID
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from . import occ_util as U
+
+    t0 = time.perf_counter()
+    tol = float(tol)
+    info = {
+        "applied": False,
+        "tol_mm": tol,
+        "min_poles": int(min_poles),
+        "c3_simplified": 0,
+        "pc_simplified": 0,
+        "c3_poles_before": 0,
+        "c3_poles_after": 0,
+        "pc_poles_before": 0,
+        "pc_poles_after": 0,
+        "seconds": 0.0,
+    }
+    if shape is None or shape.IsNull() or not bool(BRepCheck_Analyzer(shape).IsValid()):
+        info["reason"] = "input_invalid"
+        return shape, info
+
+    try:
+        n_solids_0 = U.count(shape, TopAbs_SOLID)
+        n_faces_0 = U.count(shape, TopAbs_FACE)
+        vol_0 = U.volume(shape)
+
+        sh = BRepBuilderAPI_Copy(shape, True).Shape()
+        builder = BRep_Builder()
+
+        seen_f = []
+        ex = TopExp_Explorer(sh, TopAbs_FACE)
+        while ex.More():
+            f = TopoDS.Face(ex.Current())
+            if not any(f.IsSame(x) for x in seen_f):
+                seen_f.append(f)
+            ex.Next()
+
+        face_uv_tol = []
+        for f in seen_f:
+            s = BRepAdaptor_Surface(f)
+            u_res = abs(float(s.UResolution(tol)))
+            v_res = abs(float(s.VResolution(tol)))
+            pos = [r for r in (u_res, v_res) if r > 0.0]
+            t2 = min(pos) if pos else 1e-4
+            face_uv_tol.append(max(1e-7, min(t2, tol)))
+
+        seen_e = []
+        edge_faces = []
+        for fi, f in enumerate(seen_f):
+            ex2 = TopExp_Explorer(f, TopAbs_EDGE)
+            while ex2.More():
+                e = TopoDS.Edge(ex2.Current())
+                idx = -1
+                for i, oe in enumerate(seen_e):
+                    if e.IsSame(oe):
+                        idx = i
+                        break
+                if idx == -1:
+                    idx = len(seen_e)
+                    seen_e.append(e)
+                    edge_faces.append([])
+                if fi not in edge_faces[idx]:
+                    edge_faces[idx].append(fi)
+                ex2.Next()
+
+        n_c3, n_pc = 0, 0
+        p3_before, p3_after = 0, 0
+        p2_before, p2_after = 0, 0
+
+        for ei, e in enumerate(seen_e):
+            if BRep_Tool.Degenerated_s(e):
+                continue
+            try:
+                ac = BRepAdaptor_Curve(e)
+                if ac.GetType() == GeomAbs_BSplineCurve:
+                    bs = ac.BSpline()
+                    nb = int(bs.NbPoles())
+                    p3_before += nb
+                    if nb > min_poles:
+                        tc = Geom_TrimmedCurve(bs, ac.FirstParameter(), ac.LastParameter())
+                        app = GeomConvert_ApproxCurve(tc, tol, GeomAbs_C2, max_seg, 3)
+                        if app.IsDone() and app.HasResult():
+                            nc3 = app.Curve()
+                            if nc3.NbPoles() < nb:
+                                err = float(app.MaxError())
+                                new_tol = max(float(BRep_Tool.Tolerance_s(e)), err + 1e-5)
+                                builder.UpdateEdge(e, nc3, new_tol)
+                                builder.Range(e, nc3.FirstParameter(), nc3.LastParameter())
+                                n_c3 += 1
+                                p3_after += int(nc3.NbPoles())
+                            else:
+                                p3_after += nb
+                        else:
+                            p3_after += nb
+                    else:
+                        p3_after += nb
+            except Exception:  # noqa: BLE001
+                pass
+
+            for fi in edge_faces[ei]:
+                f = seen_f[fi]
+                try:
+                    ac2 = BRepAdaptor_Curve2d(e, f)
+                    if ac2.GetType() == GeomAbs_BSplineCurve:
+                        bs2 = ac2.BSpline()
+                        nb2 = int(bs2.NbPoles())
+                        p2_before += nb2
+                        if nb2 > min_poles:
+                            tc2 = Geom2d_TrimmedCurve(bs2, ac2.FirstParameter(), ac2.LastParameter())
+                            app2 = Geom2dConvert_ApproxCurve(tc2, face_uv_tol[fi], GeomAbs_C2, max_seg, 3)
+                            if app2.IsDone() and app2.HasResult():
+                                nc2 = app2.Curve()
+                                if nc2.NbPoles() < nb2:
+                                    cur_tol = max(float(BRep_Tool.Tolerance_s(e)), tol)
+                                    builder.UpdateEdge(e, nc2, f, cur_tol)
+                                    builder.Range(e, f, nc2.FirstParameter(), nc2.LastParameter())
+                                    n_pc += 1
+                                    p2_after += int(nc2.NbPoles())
+                                else:
+                                    p2_after += nb2
+                            else:
+                                p2_after += nb2
+                        else:
+                            p2_after += nb2
+                except Exception:  # noqa: BLE001
+                    pass
+
+        info.update(
+            c3_simplified=n_c3,
+            pc_simplified=n_pc,
+            c3_poles_before=p3_before,
+            c3_poles_after=p3_after,
+            pc_poles_before=p2_before,
+            pc_poles_after=p2_after,
+        )
+
+        if n_c3 == 0 and n_pc == 0:
+            info["reason"] = "no_dense_bspline_curves"
+            info["seconds"] = round(time.perf_counter() - t0, 3)
+            return shape, info
+
+        BRepLib.SameParameter_s(sh, tol * 2.0, True)
+
+        valid_after = bool(BRepCheck_Analyzer(sh).IsValid())
+        n_solids_1 = U.count(sh, TopAbs_SOLID)
+        n_faces_1 = U.count(sh, TopAbs_FACE)
+        vol_1 = U.volume(sh)
+        vol_drift = abs(vol_1 - vol_0) / max(abs(vol_0), 1e-9)
+
+        if not valid_after or n_solids_1 != n_solids_0 or n_faces_1 != n_faces_0 or vol_drift > 1e-3:
+            info["reason"] = (
+                f"rollback(valid={valid_after},solids={n_solids_1}/{n_solids_0},"
+                f"faces={n_faces_1}/{n_faces_0},vol_drift={vol_drift:.6f})"
+            )
+            info["seconds"] = round(time.perf_counter() - t0, 3)
+            log(f"[impeller] boundary curve simplification rolled back: {info['reason']}")
+            return shape, info
+
+        info["applied"] = True
+        info["seconds"] = round(time.perf_counter() - t0, 3)
+        log(
+            f"[impeller] boundary curves simplified ({info['seconds']:.2f}s): "
+            f"3D {p3_before}->{p3_after} ({n_c3} edges), 2D {p2_before}->{p2_after} ({n_pc} pcurves)"
+        )
+        return sh, info
+    except Exception as ex:  # noqa: BLE001
+        info["reason"] = f"{type(ex).__name__}: {ex}"
+        info["seconds"] = round(time.perf_counter() - t0, 3)
+        log(f"[impeller] boundary curve simplification skipped: {info['reason']}")
+        return shape, info
+
+
 def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=True, floor=True, floor_delta=0.4,
           fuse_bench=False, fuse_fast=False, tol=None, nose_fillet=True):
     """Hub (revolved profile) + N blades (slab trimmed to the blade envelope, patterned), fused into one
@@ -2430,6 +2619,8 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
             "applied": False,
             "reason": "disabled" if not nose_fillet else "base_shape_invalid",
         }
+    curve_tol = min(1e-3, 0.5 * surf_tol) if surf_tol > 0 else 1e-3
+    shape, curve_simp_info = _simplify_boundary_curves(shape, tol=curve_tol, log=log)
     info = {"valid": bool(BRepCheck_Analyzer(shape).IsValid()), "n_solids": U.count(shape, TopAbs_SOLID),
             "n_faces": U.count(shape, TopAbs_FACE), "volume": U.volume(shape), "hub_volume": U.volume(hub),
             "blade_volume": U.volume(blade), "slab_valid": slab_valid, "blade_trim_boolean": trim_method,
@@ -2439,6 +2630,7 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
             "blade_regularization": blade_reg_info,
             "nose_cone_fillet": nose_fillet_info,
             "te_trim": te_trim_info,
+            "boundary_curve_simplification": curve_simp_info,
             "seconds": round(time.time() - t0, 1), "tol": surf_tol,
             "fuse_profile": fuse_prof.table()}
     try:

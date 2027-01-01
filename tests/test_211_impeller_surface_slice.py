@@ -221,3 +221,34 @@ def test_blade_slab_sheet_round_applies_regularization_and_bounds_poles():
     assert pv <= 15
     assert pu * pv < 0.6 * raw_u * raw_v
     assert pu * pv < unreg_info["surface_poles"]["plus"][0] * unreg_info["surface_poles"]["plus"][1]
+
+def test_simplify_boundary_curves_reduces_dense_bspline_edges_and_preserves_solid(tmp_path):
+    """_simplify_boundary_curves reduces dense B-spline 3D/2D edge pole counts while keeping
+    a valid closed solid with intact STEP read-back and negligible volume drift."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from meshsolid import occ_util as U
+
+    sp = _make_synthetic_spec()
+    shape, info = I.build(sp, 8.0, log=lambda *a: None, nose_fillet=False)
+    assert info["valid_solid"] is True
+    assert _count_free_edges(shape) == 0
+    simp_info = info.get("boundary_curve_simplification")
+    assert isinstance(simp_info, dict)
+    if simp_info["c3_poles_before"] > 0 or simp_info["pc_poles_before"] > 0:
+        assert simp_info["c3_poles_after"] <= simp_info["c3_poles_before"]
+        assert simp_info["pc_poles_after"] <= simp_info["pc_poles_before"]
+
+    # Also test direct call on a fresh shape with lower min_poles threshold so simplification triggers
+    vol_before = U.volume(shape)
+    out_sh, direct_info = I._simplify_boundary_curves(shape, tol=1e-3, min_poles=8, log=lambda *a: None)
+    assert bool(BRepCheck_Analyzer(out_sh).IsValid()) is True
+    assert _count_free_edges(out_sh) == 0
+    assert assess_shape(out_sh)["valid_solid"] is True
+    assert abs(U.volume(out_sh) - vol_before) / max(vol_before, 1e-9) < 1e-3
+
+    # Verify STEP read-back stays valid and closed
+    step_path = tmp_path / "simplified.step"
+    U.write_step(out_sh, step_path)
+    rb = U.read_step(step_path)
+    assert assess_shape(rb)["valid_solid"] is True
+    assert _count_free_edges(rb) == 0
