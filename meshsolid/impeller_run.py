@@ -79,7 +79,7 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
         import os
         fuse_bench = bool(getattr(pr, "fuse_bench", False) or os.environ.get("MESHSOLID_FUSE_BENCH") == "1")
         shape, binfo = I.build(spec, bore, log=_build_log, fuse_bench=fuse_bench,
-                               fuse_fast=bool(getattr(pr, "fuse_fast", False)), tol=tol)
+                               fuse_fast=bool(getattr(pr, "fuse_fast", False)), tol=tol, mesh=mesh)
     finally:
         imp["build_log"] = _blog[-200:]
     imp["build"] = binfo
@@ -90,6 +90,13 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
         rep.setdefault("warnings", []).append(
             "leading-edge round not modelled: the LE edges in the eye plane are sharp "
             f"(estimated r {le.get('rho', float('nan')):.2f} mm; {le.get('method', 'not attempted')})")
+    rf = binfo.get("root_fillet") or binfo.get("nose_cone_fillet") or {}
+    if rf.get("structural_defect"):
+        rep.setdefault("warnings", []).append(
+            "STRUCTURAL DEFECT: root fillet not applied at scan-measured constant radius "
+            f"({rf.get('measured_radius_mm')} mm; status={rf.get('status')}; "
+            f"edges_selected={rf.get('edges_selected')}; reason={rf.get('reason')})"
+        )
     imp["blade_parameters"] = I.blade_parameters(spec)
     imp["nominal"] = {"back_face": "flat plane z = 0 (the scan's back plane)",
                       "balance_cuts": "not modelled: built to the nominal surfaces, listed under balance_cuts",

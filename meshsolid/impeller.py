@@ -514,6 +514,109 @@ class Spec:
         return MerMap(self.hub, self.shroud)
 
 
+def _fit_inducer_le_top_rz(spec: Spec, r, th, z, z_front: float | None = None):
+    """Measure the inducer blade-top meridional profile (r, z) near the camber centreline
+    from the scan, rising from the flat LE plane z_le into the revolved nose profile.
+    Returns (le_top_rz ndarray (M, 2) ordered shroud->nose, diag dict) or (None, diag)."""
+    try:
+        hsp = spec.hub_spline
+        t_lo, t_hi = spec.hub_t
+        r_hub_le = float(spec.hub.at(0.0)[0])
+        r_sh_le = float(spec.shroud.at(0.0)[0])
+        if r_sh_le <= r_hub_le + 1.0:
+            return None, {"ok": False, "reason": "narrow_span"}
+        z_cap = (float(z_front) - 0.35) if z_front is not None else (float(spec.z_le) + 6.0)
+        # Precompute revolved hub/nose z_hub(r) so we compare blade-above-hub dz_b vs passage-above-hub dz_p.
+        # Marching inward from shroud toward the nose and stopping when (dz_b - dz_p) < 0.25 mm prevents the
+        # fitted blade top from climbing up the revolved nose cone.
+        t_grid = np.linspace(t_lo - 10.0, t_hi + 5.0, 500)
+        s_grid = hsp(t_grid)
+        rh_g = 0.5 * (s_grid + t_grid)
+        zh_g = 0.5 * (s_grid - t_grid)
+        o_g = np.argsort(rh_g)
+        dz_all = z - np.interp(r, rh_g[o_g], zh_g[o_g])
+
+        r_lo = max(1.0, r_hub_le - 2.0)
+        r_grid = np.linspace(r_sh_le, r_lo, 40)
+        dr = 0.5 * abs(float(r_grid[1] - r_grid[0])) + 0.12
+        r_pts, z_pts = [], []
+        for rc in r_grid:
+            m = (np.abs(r - rc) <= dr) & (z > spec.z_le - 1.5) & (z < z_cap)
+            if int(m.sum()) < 15:
+                continue
+            v_a = float(np.clip((rc - r_hub_le) / max(r_sh_le - r_hub_le, 1.0), 0.0, 1.0))
+            thc = float(spec.camber(0.0, v_a))
+            dth = np.angle(np.exp(1j * spec.N * (th[m] - thc))) / spec.N
+            on_b = np.abs(dth * rc) < 0.55
+            in_p = np.abs(dth * rc) > 1.5
+            if int(on_b.sum()) < 8:
+                continue
+            dz_b = float(np.percentile(dz_all[m][on_b], 90))
+            dz_p = float(np.percentile(dz_all[m][in_p], 90)) if int(in_p.sum()) >= 8 else 0.0
+            if rc < r_hub_le + 1.0 and (dz_b - dz_p) < 0.25:
+                break
+            zb = float(np.percentile(z[m][on_b], 90))
+            r_pts.append(float(rc))
+            z_pts.append(max(zb, float(spec.z_le)))
+        if len(r_pts) < 4:
+            return None, {"ok": False, "reason": "too_few_samples", "n": len(r_pts)}
+        # Reverse to strictly increasing r (nose -> shroud) for smoothing, then return shroud -> nose
+        r_arr = np.asarray(r_pts[::-1], float)
+        z_arr = np.asarray(z_pts[::-1], float)
+        # Keep flat at z_le over the outer half of span, allow smooth monotonic rise toward nose
+        r_mid = r_hub_le + 0.5 * (r_sh_le - r_hub_le)
+        z_arr = np.where(r_arr >= r_mid, float(spec.z_le), z_arr)
+        # Enforce non-increasing z with increasing r (monotonic rise toward the nose)
+        for i in range(len(z_arr) - 2, -1, -1):
+            z_arr[i] = max(z_arr[i], z_arr[i + 1])
+        # Smooth with a 3-point moving average on the inner rising portion
+        if len(z_arr) >= 5:
+            z_sm = z_arr.copy()
+            for i in range(1, len(z_arr) - 1):
+                if r_arr[i] < r_mid:
+                    z_sm[i] = 0.25 * z_arr[i - 1] + 0.5 * z_arr[i] + 0.25 * z_arr[i + 1]
+            z_arr = np.maximum(z_sm, float(spec.z_le))
+        if float(z_arr.max() - spec.z_le) < 0.15:
+            return None, {"ok": False, "reason": "flat_top", "max_rise_mm": round(float(z_arr.max() - spec.z_le), 4)}
+        # Extend ~0.6 mm radially inside the nose at z_nose_top (flat cap, never climbing up the nose)
+        r_nose_in = max(0.5, float(r_arr[0]) - 0.6)
+        z_nose_in = min(z_cap, float(z_arr[0]) + 0.05)
+        # Keep only the inner rising segment plus a single outer endpoint so env avoids collinear knot pileup
+        inner_mask = r_arr <= r_mid + 0.25
+        pts = np.vstack([
+            [r_nose_in, z_nose_in],
+            np.c_[r_arr[inner_mask], z_arr[inner_mask]],
+            [r_sh_le, float(spec.z_le)],
+        ])
+        # Deduplicate strictly increasing r, then return shroud -> nose order
+        keep = [0]
+        for i in range(1, len(pts)):
+            if pts[i, 0] > pts[keep[-1], 0] + 0.05:
+                keep.append(i)
+        pts = pts[keep]
+        pts_sh_to_nose = pts[::-1].copy()
+        return pts_sh_to_nose, {
+            "ok": True,
+            "n_pts": int(len(pts_sh_to_nose)),
+            "z_le_mm": round(float(spec.z_le), 4),
+            "z_nose_mm": round(float(z_arr[0]), 4),
+            "r_nose_mm": round(float(r_arr[0]), 4),
+            "max_rise_mm": round(float(z_arr[0] - spec.z_le), 4),
+        }
+    except Exception as ex:  # noqa: BLE001
+        return None, {"ok": False, "reason": f"{type(ex).__name__}: {ex}"}
+
+
+def _eval_z_top(spec: Spec, r_vals):
+    """Evaluate the inducer blade-top z(r) curve (falls back to constant spec.z_le)."""
+    top_rz = getattr(spec, "le_top_rz", None)
+    if top_rz is None or len(top_rz) < 2:
+        return float(spec.z_le)
+    pts = np.asarray(top_rz, float)
+    order = np.argsort(pts[:, 0])
+    return np.interp(r_vals, pts[order, 0], pts[order, 1])
+
+
 def _even_faces(mesh, trigger=0.1, rel=0.01):
     """Face-centre statistics assume small, even facets.  CAD exports carry long facets on flat, ruled and
     revolved faces (area-weighted 90th percentile of the longest facet edge > trigger * radius); those are
@@ -685,7 +788,7 @@ class _CamberExt(_Ext2):
 
 
 def _fit_sides(p, v, dl, side, rr, inner, cells=(60, 28), box=(0.03, 0.97, 0.0, 0.92),
-               diag_dir=None, capture_tag=""):
+               diag_dir=None, capture_tag="", exclude_root_below_v=False, smooth_budget_mm=0.01):
     """Each blade side as offset-from-camber(p, v): cell medians over the stacked sectors (robust to
     outliers and to the rounded edges, which are outside the box), holes filled by interpolation, then a
     lightly smoothed bicubic spline on the cell grid.  Outside the box the surface is continued linearly
@@ -707,6 +810,16 @@ def _fit_sides(p, v, dl, side, rr, inner, cells=(60, 28), box=(0.03, 0.97, 0.0, 
         for a, b in zip(starts, ends):
             if b - a >= 5:
                 c = key[a]; G[c // cells[1], c % cells[1]] = np.median(f[a:b]); cnt[c // cells[1], c % cells[1]] = b - a
+        # When root-band scan points were excluded, extrapolate each p-column's clean blade offset
+        # constantly downward into the hub/floor (zero root flare, sharp theoretical corner for filleting).
+        if exclude_root_below_v:
+            for i_row in range(cells[0]):
+                row = G[i_row]
+                g_row = np.isfinite(row)
+                if g_row.sum() >= 2 and not g_row[0]:
+                    ig = np.nonzero(g_row)[0]
+                    val0 = float(np.median(row[ig[:min(3, len(ig))]]))
+                    row[:ig[0]] = val0
         PP, VV = np.meshgrid(pc, vc, indexing="ij")
         good = np.isfinite(G)
         if (~good).any():
@@ -729,7 +842,7 @@ def _fit_sides(p, v, dl, side, rr, inner, cells=(60, 28), box=(0.03, 0.97, 0.0, 
         spl = None; tried = []; errors = []
         for fac in (1.0, 4.0, 16.0, 64.0, 256.0):   # smoothing budget (0.01 mm)^2 per cell, relaxed if it oscillates
             try:
-                cand = RectBivariateSpline(pc, vc, G, kx=3, ky=3, s=fac * G.size * (0.01 / rm) ** 2)
+                cand = RectBivariateSpline(pc, vc, G, kx=3, ky=3, s=fac * G.size * (float(smooth_budget_mm) / rm) ** 2)
                 dv_ = _dev(cand)
             except Exception as ex:  # noqa: BLE001  FITPACK failure: try the next candidate
                 errors.append(f"s x{fac:g}: {type(ex).__name__}: {ex}")
@@ -886,11 +999,15 @@ def analyse(mesh, n_axis_iter=6, log=print, diag_dir=None):
         # constant below
         # and away from the LE/TE end cells (partly past the blade ends: edge rounds, trailing-edge faces,
         # the exit rim), extended linearly from there
-        j0 = int(np.searchsorted(vc, 0.12))
+        # Change C: fit camber above the root fillet band (v >= 0.25) with regularized budget (0.15 mm)
+        # inside the fit so streamwise p-ripples near the hub do not pinch rolling-ball root fillets.
+        j0 = int(np.searchsorted(vc, 0.25))
+        if j0 >= nV - 4:
+            j0 = int(np.searchsorted(vc, 0.12))
         i0, i1 = 2, nP - 2
         r_m = float(np.median(r[kb]))
         cam = RectBivariateSpline(pc[i0:i1], vc[j0:], U[i0:i1, j0:], kx=3, ky=3,
-                                  s=(i1 - i0) * (nV - j0) * (0.02 / r_m) ** 2)
+                                  s=(i1 - i0) * (nV - j0) * (0.15 / r_m) ** 2)
         camx = _CamberExt(cam, (pc[i0], vc[j0]), (pc[i1 - 1], vc[-1]), lin=(True, True, False, True))
         thc = camx(p, v)
         dl = np.angle(np.exp(1j * N * (th[kb] - thc))) / N
@@ -899,8 +1016,35 @@ def analyse(mesh, n_axis_iter=6, log=print, diag_dir=None):
         # hub-floor ridges between the blades are not blade sides
         nb = (np.abs(nt[kb]) > 0.5) | (np.abs(dl) * r[kb] < 4.0)
         kb, p, v, dl, side, thc = kb[nb], p[nb], v[nb], dl[nb], side[nb], thc[nb]
-        inner = (p > 0.03) & (p < 0.97) & (v > 0.0) & (v < 0.92)
-        fits, fstats = _fit_sides(p, v, dl, side, r[kb], inner, diag_dir=diag_dir, capture_tag=f"pass{it}")
+        # Change B: measure root fillet flare height from the scan (never hard-coded) and exclude the root
+        # fillet band from blade-side fitting so the blade side extrapolates cleanly to a sharp hub corner.
+        hr_k, hz_k = H.at(np.clip(p, 0.0, 1.0))
+        sr_k, sz_k = Sh.at(np.clip(p, 0.0, 1.0))
+        L_span_k = np.hypot(sr_k - hr_k, sz_k - hz_k)
+        hh_k = v * L_span_k
+        mid_m = (p > 0.15) & (p < 0.85) & (v > 0.35) & (v < 0.55) & (np.abs(nt[kb]) > 0.5)
+        r_root_est = 0.0
+        if int(mid_m.sum()) >= 50:
+            hw_mid = float(np.median(np.abs(dl[mid_m]) * r[kb][mid_m]))
+            for h0 in np.arange(0.2, 4.2, 0.2):
+                bm = (p > 0.15) & (p < 0.85) & (hh_k >= h0) & (hh_k < h0 + 0.2)
+                if int(bm.sum()) < 40:
+                    continue
+                if float(np.median(np.abs(dl[bm]) * r[kb][bm])) - hw_mid > 0.12:
+                    r_root_est = float(h0 + 0.2)
+        if r_root_est >= 0.4:
+            root_cut = np.minimum(1.5 * r_root_est, 0.50 * L_span_k)
+            inner = (p > 0.03) & (p < 0.97) & (v > 0.0) & (v < 0.92) & (hh_k >= root_cut) & (np.abs(nt[kb]) > 0.5)
+            v0_fit = float(np.percentile(v[inner], 2)) if int(inner.sum()) >= 100 else 0.0
+            fits, fstats = _fit_sides(p, v, dl, side, r[kb], inner, cells=(60, 20),
+                                      box=(0.03, 0.97, v0_fit, 0.92), diag_dir=diag_dir,
+                                      capture_tag=f"pass{it}", exclude_root_below_v=True,
+                                      smooth_budget_mm=0.04)
+            info["root_band_excluded_mm"] = round(float(1.5 * r_root_est), 4)
+            info["root_flare_est_mm"] = round(float(r_root_est), 4)
+        else:
+            inner = (p > 0.03) & (p < 0.97) & (v > 0.0) & (v < 0.92)
+            fits, fstats = _fit_sides(p, v, dl, side, r[kb], inner, diag_dir=diag_dir, capture_tag=f"pass{it}")
         log(f"[impeller] pass {it}: N={N} hub rms {hrms:.4f} shroud rms {srms:.4f} z_le {z_le:.3f} r_te {r_te:.3f} sides {fstats}")
         if it == n_axis_iter:
             break
@@ -940,6 +1084,9 @@ def analyse(mesh, n_axis_iter=6, log=print, diag_dir=None):
     info["le_round"] = le
     spec.le_round = le
     spec.eye = None if eye is None else {"z_front": eye["z_front"], "r_cyl": eye["r_cyl"], "kind": eye.get("kind", "stub_cylinder")}
+    _zf_eye = eye["z_front"] if eye is not None else None
+    spec.le_top_rz, _le_top_diag = _fit_inducer_le_top_rz(spec, r, th, z, z_front=_zf_eye)
+    info["le_top_rz"] = _le_top_diag
     info.update({"eye": spec.eye, "hub_rms": hrms, "shroud_rms": srms, "side_fit": fstats, "rim_radius": R})
     try:
         spec.floor = fit_floor(spec, d)
@@ -962,11 +1109,18 @@ def analyse(mesh, n_axis_iter=6, log=print, diag_dir=None):
             thc_ = camx(np.clip(p, -0.05, 1.05), np.clip(v, -0.15, 1.1))
             k_ = np.rint((th[kb] - thc_ - dl) * N / (2 * np.pi)).astype(int) % N
             isS = (k_ % 2) == par; rr_ = r[kb]
+            _exc_root = bool(info.get("root_band_excluded_mm", 0.0) > 0.0)
+            _v0_f = float(np.percentile(v[inner & (~isS)], 2)) if (_exc_root and int((inner & (~isS)).sum()) >= 100) else 0.0
+            _v0_s = float(np.percentile(v[inner & isS], 2)) if (_exc_root and int((inner & isS).sum()) >= 100) else 0.0
             ff, fst = _fit_sides(p[~isS], v[~isS], dl[~isS], side[~isS], rr_[~isS], inner[~isS],
-                                 diag_dir=diag_dir, capture_tag="full")
+                                 cells=(60, 20) if _exc_root else (60, 28),
+                                 box=(0.03, 0.97, _v0_f, 0.92), diag_dir=diag_dir, capture_tag="full",
+                                 exclude_root_below_v=_exc_root, smooth_budget_mm=0.04 if _exc_root else 0.01)
             ps0 = min(0.5, fam["p_split"] + 0.02)
             sf, sst = _fit_sides(p[isS], v[isS], dl[isS], side[isS], rr_[isS], inner[isS] & (p[isS] > ps0),
-                                 box=(max(0.03, ps0), 0.97, 0.0, 0.92), diag_dir=diag_dir, capture_tag="splitter")
+                                 cells=(60, 20) if _exc_root else (60, 28),
+                                 box=(max(0.03, ps0), 0.97, _v0_s, 0.92), diag_dir=diag_dir, capture_tag="splitter",
+                                 exclude_root_below_v=_exc_root, smooth_budget_mm=0.04 if _exc_root else 0.01)
             spec.sides = ff; spec.sides_splitter = sf
             info["side_fit_mixed"] = fstats
             info["side_fit"] = fst; info["side_fit_splitter"] = sst
@@ -1104,6 +1258,10 @@ def _bspline_curve(P3, tol=1e-4):
 
 
 def _bspline_surface(G, tol=2e-3):
+    return _bspline_surface_raw(G, tol=tol)
+
+
+def _bspline_surface_raw(G, tol=2e-3):
     """G: (nu, nv, 3) grid of points -> approximating B-spline surface (degree 3..8, C2).  Approximation of
     points that lie on a smooth surface keeps the control net next to the data (bounded poles).  The
     approximation can still diverge on some grids (wild poles between the data): the surface is sampled
@@ -1315,7 +1473,7 @@ def _regularize_blade_side_grid(
     return G_reg, diag
 
 
-def _apply_le_round_and_thickness_cyl(g_p, g_m, frame, z_le, le_rho, le_apply, t_floor):
+def _apply_le_round_and_thickness_cyl(g_p, g_m, frame, z_le, le_rho, le_apply, t_floor, z_top_fn=None):
     """Apply the analytical leading-edge round offset and thickness floor in cylindrical
     coordinates around frame so meridional (R, Z) monotonicity is preserved without folds."""
     Qp = np.asarray(g_p, dtype=float) - frame.a0
@@ -1325,8 +1483,10 @@ def _apply_le_round_and_thickness_cyl(g_p, g_m, frame, z_le, le_rho, le_apply, t
     rp, thp = np.hypot(xp, yp), np.arctan2(yp, xp)
     rm, thm = np.hypot(xm, ym), np.arctan2(ym, xm)
     if le_apply and le_rho:
-        thp = thp + _le_round_offset(z_le - zp, le_rho) / np.maximum(rp, 1e-6)
-        thm = thm - _le_round_offset(z_le - zm, le_rho) / np.maximum(rm, 1e-6)
+        z_ref_p = z_top_fn(rp) if z_top_fn is not None else z_le
+        z_ref_m = z_top_fn(rm) if z_top_fn is not None else z_le
+        thp = thp + _le_round_offset(z_ref_p - zp, le_rho) / np.maximum(rp, 1e-6)
+        thm = thm - _le_round_offset(z_ref_m - zm, le_rho) / np.maximum(rm, 1e-6)
     dth = (thp - thm + np.pi) % (2.0 * np.pi) - np.pi
     rmid = np.maximum(0.5 * (rp + rm), 1e-6)
     thin = (dth * rmid) < float(t_floor)
@@ -1345,7 +1505,10 @@ def blade_slab(spec: Spec, pr=(-0.05, 1.05), vr=(-0.15, 1.10), n=(61, 31), le_rh
     """Closed solid between the two fitted side surfaces, extended past LE, TE, tip and into the hub
     (trimmed later).  The four closing faces are ruled between the side surfaces' boundary curves."""
     F = spec.frame; mm = spec.mermap()
-    pn_base = np.linspace(*pr, n[0])
+    _top_rz = getattr(spec, "le_top_rz", None)
+    _z_top_fn = (lambda r_: _eval_z_top(spec, r_)) if (_top_rz is not None and len(_top_rz) >= 2) else None
+    pr_use = (min(float(pr[0]), -0.18), float(pr[1])) if _z_top_fn is not None else pr
+    pn_base = np.linspace(*pr_use, n[0])
     vn = np.linspace(*vr, n[1])
     pn = pn_base
     if le_rho:
@@ -1368,7 +1531,8 @@ def blade_slab(spec: Spec, pr=(-0.05, 1.05), vr=(-0.15, 1.10), n=(61, 31), le_rh
             # slope smoothed along p instead (only done when a fold is found, so clean grids are unchanged)
             thc_, tp_, tm_ = (_tip_continuation(fn, P_, V_) for fn in (spec.camber, spec.sides[1], spec.sides[-1]))
         if apply_le and le_rho:
-            g_ = _le_round_offset(spec.z_le - Z_, le_rho) / R_          # angle, <= 0
+            z_ref_ = _z_top_fn(R_) if _z_top_fn is not None else spec.z_le
+            g_ = _le_round_offset(z_ref_ - Z_, le_rho) / R_          # angle, <= 0
             tp_ = tp_ + g_; tm_ = tm_ - g_
         # the extensions beyond the data (tip, LE/TE overhang) are linear and can make the two sides cross;
         # keep at least 30% of the in-data median thickness (those parts are trimmed away anyway)
@@ -1402,7 +1566,7 @@ def blade_slab(spec: Spec, pr=(-0.05, 1.05), vr=(-0.15, 1.10), n=(61, 31), le_rh
                 base_clean = (_grid_folds(g_p) == 0 and _grid_folds(g_m) == 0)
                 t_floor = min(t_min, t_min_base)
                 g_p, g_m, thin = _apply_le_round_and_thickness_cyl(
-                    g_p, g_m, F, spec.z_le, le_rho, le_apply, t_floor
+                    g_p, g_m, F, spec.z_le, le_rho, le_apply, t_floor, z_top_fn=_z_top_fn
                 )
                 in_p = pn >= 0.0
                 in_clean = (_grid_folds(g_p[in_p]) == 0 and _grid_folds(g_m[in_p]) == 0) if int(in_p.sum()) >= 3 else True
@@ -1550,7 +1714,11 @@ def floor_slab(spec, delta, depth=0.4, pr=(-0.03, 1.03), fr=(0.02, 0.98), n=(64,
     p = P.ravel(); fi = Fi.ravel()
     hr, hz = spec.hub.at(np.clip(p, 0, 1)); sr, sz = spec.shroud.at(np.clip(p, 0, 1)); L = np.hypot(sr - hr, sz - hz)
     th = spec.camber(np.clip(p, 0, 1), np.full_like(p, fl["v_cam"])) + fi * 2 * np.pi / N
-    top = np.maximum(h(p, fi), -0.5 * delta)          # never below the lowered hub surface
+    raw_top = np.maximum(h(p, fi), -0.5 * delta)      # never below the lowered hub surface
+    # Smoothly dive below the revolved nose at p <= 0 so the floor meets the nose cleanly with zero eye-plane slivers
+    u_bl = np.clip(p / 0.04, 0.0, 1.0)
+    w_bl = u_bl * u_bl * (3.0 - 2.0 * u_bl)
+    top = (1.0 - w_bl) * (-0.25 * delta) + w_bl * raw_top
     grids = []
     for vv in (top / L, -(delta + depth) / L):
         R, Z = mm.rz(p, vv)
@@ -1841,26 +2009,35 @@ def _blade(spec, env, rb, le_round=True, log=print, surf_tol=2e-3):
         # round built into the side sheets (no OCC fillet): slab rebuilt with the sides pulled in near the
         # eye plane, then trimmed; accepted if valid and its volume is a little below the sharp blade's
         from OCP.BRepCheck import BRepCheck_Analyzer as _BA
+        # Change E: clamp le_rho to measured LE half-thickness so thin unfilleted blades never pinch/invert
+        _mm_le = spec.mermap()
+        _vv_le = np.linspace(0.15, 0.85, 15)
+        _rr_le, _ = _mm_le.rz(np.full_like(_vv_le, 0.05), _vv_le)
+        _t_le = (spec.sides[1](np.full_like(_vv_le, 0.05), _vv_le) - spec.sides[-1](np.full_like(_vv_le, 0.05), _vv_le)) * _rr_le
+        _half_t_le = 0.5 * float(np.median(np.abs(_t_le))) if len(_t_le) else float(rho)
+        _rho_cap = max(0.05, min(float(rho), 0.90 * _half_t_le))
         for f_ in (1.0, 0.75, 0.5):
             if over():
                 return None
+            _rho_try = f_ * _rho_cap
             try:
-                v_sharp = U_volume(_blade_trim_common(blade_slab(spec, le_rho=f_ * rho, le_apply=False, surf_tol=surf_tol)[0], env, log, "le_round"))
+                v_sharp = U_volume(_blade_trim_common(blade_slab(spec, le_rho=_rho_try, le_apply=False, surf_tol=surf_tol)[0], env, log, "le_round"))
                 reg_info_r = {}
-                slab_r, _ = blade_slab(spec, le_rho=f_ * rho, surf_tol=surf_tol, reg_info=reg_info_r)
+                slab_r, _ = blade_slab(spec, le_rho=_rho_try, surf_tol=surf_tol, reg_info=reg_info_r)
                 b_ = _blade_trim_common(slab_r, env, log, "le_round")
-                ok = (not b_.IsNull()) and _BA(slab_r).IsValid() and _BA(b_).IsValid() and 0.95 * v_sharp < U_volume(b_) < v_sharp
+                _vb = U_volume(b_) if (b_ is not None and not b_.IsNull()) else 0.0
+                ok = (b_ is not None and not b_.IsNull()) and _BA(slab_r).IsValid() and _BA(b_).IsValid() and 0.90 * v_sharp < _vb < v_sharp
             except Exception as ex_:  # noqa: BLE001
                 from .errors import BladeTrimTimeout
                 if isinstance(ex_, BladeTrimTimeout):
                     raise
                 attempts.append({"stage": "sheet_round", "rho": f_ * rho, "ok": False, "error": str(ex_)})
                 continue
-            attempts.append({"stage": "sheet_round", "rho": f_ * rho, "ok": bool(ok),
-                             "volume": U_volume(b_) if b_ is not None and not b_.IsNull() else None, "volume_sharp": v_sharp})
+            attempts.append({"stage": "sheet_round", "rho": _rho_try, "ok": bool(ok),
+                             "volume": _vb if b_ is not None and not b_.IsNull() else None, "volume_sharp": v_sharp})
             if ok:
-                log(f"[impeller] LE round r={f_ * rho:.3f} built into the side sheets")
-                return b_, (sv | {"blade_regularization": reg_info_r}) | {"rho": f_ * rho, "ok": True, "method": "sheet_round", "rho_estimated": rho, "attempts": attempts}
+                log(f"[impeller] LE round r={_rho_try:.3f} built into the side sheets (raw {rho:.3f}, half_t {_half_t_le:.3f})")
+                return b_, (sv | {"blade_regularization": reg_info_r}) | {"rho": _rho_try, "ok": True, "method": "sheet_round", "rho_estimated": rho, "half_t_le": round(_half_t_le, 4), "attempts": attempts}
         return None
 
     def per_edge():
@@ -2048,17 +2225,523 @@ def _estimate_median_blade_thickness(spec: Spec) -> float:
     return 2.0
 
 
-def _fillet_hub_nose_cone_seam(shape, F: Frame, spec: Spec, *, radius_mm: float | None = None, log=print):
-    """Guarded G1/fillet blend along the sharp blade-to-hub / nose-cone seam edges.
+def _measure_root_fillet_radius(shape, F: Frame, spec: Spec, mesh, root_edges, log=print) -> dict:
+    """Measure the constant root fillet radius from the full-resolution scan mesh at stations
+    s = 3..10 mm along all root edges using normal-plane flank-line tangent circle fits.
+    Never hard-codes a radius; returns median across all blades plus per-side medians and spread."""
+    import trimesh
+    from scipy.optimize import least_squares
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.GCPnts import GCPnts_AbscissaPoint
 
-    Tries a conservative radius ladder bounded by 0.35 * median_blade_thickness and verifies
-    BRepCheck_Analyzer, zero free edges, valid_solid, and < 5% volume delta.  Rolls back
-    cleanly to the un-filleted closed solid on any OCC failure or closure regression.
+    info = {
+        "source": "scan_measured",
+        "measured_radius_mm": None,
+        "side_a_median_mm": None,
+        "side_b_median_mm": None,
+        "mad_mm": None,
+        "fit_rms_median_mm": None,
+        "n_edges": int(len(root_edges)),
+        "n_edges_measured": 0,
+        "stations_mm": [3.0, 4.0, 5.0, 6.0, 8.0, 10.0],
+        "per_edge_medians": [],
+    }
+    if mesh is None or not root_edges:
+        info["reason"] = "no_mesh_or_edges"
+        return info
+
+    def _fit_line(pts):
+        c = pts.mean(axis=0)
+        _, _, vt = np.linalg.svd(pts - c, full_matrices=False)
+        d = vt[0]
+        n = np.array([-d[1], d[0]])
+        return c, d, n
+
+    def _chain_segments(segs):
+        if len(segs) == 0:
+            return []
+        tol = 1e-3
+        pts = segs.reshape(-1, 2)
+        keys = np.round(pts / tol).astype(np.int64)
+        uniq = {}
+        vid = np.empty(len(pts), dtype=int)
+        vpos = []
+        for idx_k, k in enumerate(map(tuple, keys)):
+            j = uniq.get(k)
+            if j is None:
+                j = len(vpos)
+                uniq[k] = j
+                vpos.append(pts[idx_k])
+            vid[idx_k] = j
+        vpos = np.asarray(vpos, float)
+        adj = [[] for _ in range(len(vpos))]
+        edges_idx = vid.reshape(-1, 2)
+        for ei, (a, b) in enumerate(edges_idx):
+            if a != b:
+                adj[a].append((b, ei))
+                adj[b].append((a, ei))
+        used = np.zeros(len(edges_idx), dtype=bool)
+        chains = []
+        for start in list(range(len(vpos))):
+            for nxt, ei in adj[start]:
+                if used[ei]:
+                    continue
+                used[ei] = True
+                chain = [start, nxt]
+                cur = nxt
+                while True:
+                    found = None
+                    for nb, ej in adj[cur]:
+                        if not used[ej]:
+                            used[ej] = True
+                            found = nb
+                            break
+                    if found is None:
+                        break
+                    chain.append(found)
+                    cur = found
+                # also extend backward from start
+                cur = start
+                back = []
+                while True:
+                    found = None
+                    for nb, ej in adj[cur]:
+                        if not used[ej]:
+                            used[ej] = True
+                            found = nb
+                            break
+                    if found is None:
+                        break
+                    back.append(found)
+                    cur = found
+                full = back[::-1] + chain
+                chains.append(vpos[full])
+        return chains
+
+    def _fit_station(mesh_obj, p0, tang):
+        t_hat = tang / max(float(np.linalg.norm(tang)), 1e-12)
+        ref = np.array([1.0, 0.0, 0.0]) if abs(t_hat[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+        u_hat = np.cross(t_hat, ref); u_hat /= np.linalg.norm(u_hat)
+        v_hat = np.cross(t_hat, u_hat)
+        segs = trimesh.intersections.mesh_plane(mesh_obj, plane_normal=t_hat, plane_origin=p0)
+        if segs is None or len(segs) == 0:
+            return None
+        d3 = np.linalg.norm(segs.mean(axis=1) - p0, axis=1)
+        segs = segs[d3 <= 4.0]
+        if len(segs) < 4:
+            return None
+        rel = segs - p0
+        s2d = np.stack([rel @ u_hat, rel @ v_hat], axis=-1)
+        chains = _chain_segments(s2d)
+        if not chains:
+            return None
+        best_c = min(chains, key=lambda ch: float(np.min(np.linalg.norm(ch, axis=1))))
+        if len(best_c) < 8 or float(np.min(np.linalg.norm(best_c, axis=1))) > 1.5:
+            return None
+        ds = np.linalg.norm(np.diff(best_c, axis=0), axis=1)
+        s_arc = np.r_[0.0, np.cumsum(ds)]
+        i0 = int(np.argmin(np.linalg.norm(best_c, axis=1)))
+        ss = s_arc - s_arc[i0]
+        m = np.abs(ss) <= 3.0
+        P = best_c[m]; ss = ss[m]
+        if len(P) < 8:
+            return None
+        seg = np.diff(P, axis=0)
+        ang = np.unwrap(np.arctan2(seg[:, 1], seg[:, 0]))
+        mid = 0.5 * (ss[:-1] + ss[1:])
+        turn = np.abs(np.diff(ang))
+        cand = np.nonzero(np.abs(mid[1:]) < 0.8)[0]
+        if len(cand) == 0:
+            return None
+        ic = int(cand[np.argmax(turn[cand])]) + 1
+        sc = float(ss[ic])
+        fl = []
+        for sgn in (-1.0, 1.0):
+            got = None
+            for lo, hi in ((0.8, 2.0), (0.6, 1.6), (1.0, 2.4)):
+                mm = (sgn * (ss - sc) >= lo) & (sgn * (ss - sc) <= hi)
+                if int(mm.sum()) >= 3:
+                    got = (_fit_line(P[mm]), lo, hi)
+                    break
+            if got is None:
+                return None
+            fl.append(got)
+        (c1, d1, n1), lo1, _ = fl[0]
+        (c2, d2, n2), lo2, _ = fl[1]
+        phi = float(np.degrees(np.arccos(np.clip(abs(float(d1 @ d2)), -1.0, 1.0))))
+        if phi < 40.0:
+            return None
+        A_m = np.vstack([n1, n2])
+        if abs(float(np.linalg.det(A_m))) < 1e-6:
+            return None
+        C = np.linalg.solve(A_m, np.array([float(n1 @ c1), float(n2 @ c2)]))
+        mc = (ss - sc >= -lo1) & (ss - sc <= lo2)
+        Pc = P[mc]
+        if len(Pc) < 4:
+            return None
+
+        def resid(x):
+            X, R = x[:2], abs(x[2])
+            r_pts = np.linalg.norm(Pc - X, axis=1) - R
+            r_t1 = abs(float(n1 @ (X - c1))) - R
+            r_t2 = abs(float(n2 @ (X - c2))) - R
+            return np.r_[r_pts, 3.0 * r_t1, 3.0 * r_t2]
+
+        best = None
+        for R0 in (1.5, 2.5):
+            for dx, dy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+                sol = least_squares(resid, np.r_[C + np.array([dx * R0, dy * R0]), R0], max_nfev=80)
+                if best is None or sol.cost < best.cost:
+                    best = sol
+        X = best.x[:2]; R = float(abs(best.x[2]))
+        rms = float(np.sqrt(np.mean((np.linalg.norm(Pc - X, axis=1) - R) ** 2)))
+        if not (0.2 <= R <= 10.0) or rms > 0.15:
+            return None
+        return R, rms
+
+    edge_meds = []
+    edge_lens = []
+    all_rms = []
+    stations = [3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
+    for e in root_edges:
+        try:
+            c = BRepAdaptor_Curve(e)
+            L = float(GCPnts_AbscissaPoint.Length_s(c))
+            if L < 12.0:
+                continue
+            a, b = c.FirstParameter(), c.LastParameter()
+            ts = np.linspace(a, b, 200)
+            P3 = np.array([[c.Value(float(t)).X(), c.Value(float(t)).Y(), c.Value(float(t)).Z()] for t in ts])
+            _, _, zz = F.local(P3)
+            # Orient so s=0 is the inducer (high z) end
+            if zz[-1] > zz[0]:
+                P3 = P3[::-1]
+            arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(P3, axis=0), axis=1))]
+            r_vals = []
+            for s_st in stations:
+                if s_st >= arc[-1] - 1.0:
+                    continue
+                k = int(np.searchsorted(arc, s_st))
+                k = max(1, min(len(P3) - 2, k))
+                p0 = P3[k]
+                tang = P3[k + 1] - P3[k - 1]
+                got = _fit_station(mesh, p0, tang)
+                if got is not None:
+                    r_vals.append(got[0])
+                    all_rms.append(got[1])
+            if len(r_vals) >= 3:
+                med = float(np.median(r_vals))
+                edge_meds.append(med)
+                edge_lens.append(L)
+                info["per_edge_medians"].append({"L_mm": round(L, 3), "median_r_mm": round(med, 4), "n_stations": len(r_vals)})
+        except Exception:  # noqa: BLE001
+            continue
+
+    if not edge_meds:
+        info["reason"] = "no_valid_scan_fits"
+        return info
+
+    arr = np.asarray(edge_meds, float)
+    med_all = float(np.median(arr))
+    mad_all = float(np.median(np.abs(arr - med_all)))
+    info["measured_radius_mm"] = round(med_all, 4)
+    info["mad_mm"] = round(mad_all, 4)
+    info["n_edges_measured"] = int(len(edge_meds))
+    info["fit_rms_median_mm"] = round(float(np.median(all_rms)), 4) if all_rms else None
+    if len(edge_lens) >= 4:
+        L_mid = float(np.median(edge_lens))
+        side_a = [m for m, L in zip(edge_meds, edge_lens) if L >= L_mid]
+        side_b = [m for m, L in zip(edge_meds, edge_lens) if L < L_mid]
+        if side_a:
+            info["side_a_median_mm"] = round(float(np.median(side_a)), 4)
+        if side_b:
+            info["side_b_median_mm"] = round(float(np.median(side_b)), 4)
+    log(
+        f"[impeller] scan-measured root fillet radius={med_all:.3f} mm "
+        f"(MAD={mad_all:.3f}, n_edges={len(edge_meds)}, "
+        f"sideA={info['side_a_median_mm']}, sideB={info['side_b_median_mm']})"
+    )
+    return info
+
+
+
+def _build_rolling_ball_filleted_blade(spec: Spec, R: float, env, F: Frame, z_te_lo: float, z_te_hi: float, *,
+                                       le_round: bool = True, surf_tol: float = 2e-3, log=print):
+    """Build one closed blade solid with exact constant-radius R rolling-ball root fillet faces on both
+    sides (+1 and -1), G1-tangent to the upper blade faces and penetrating the revolved hub by 0.03 mm
+    for a crisp non-tangent boolean fuse.  Returns (trimmed_blade, diag) or (None, diag)."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.BRepFill import BRepFill
+    from OCP.BRepGProp import BRepGProp
+    from OCP.BRepLProp import BRepLProp_SLProps
+    from OCP.GProp import GProp_GProps
+    from OCP.ShapeFix import ShapeFix_Shape, ShapeFix_Solid
+    from OCP.TopAbs import TopAbs_SHELL
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from OCP.gp import gp_Pnt
+    from .hybrid_export import _count_free_edges
+
+    try:
+        hsp = spec.hub_spline
+        t_lo, t_hi = spec.hub_t
+        mm = spec.mermap()
+        R = float(R)
+        if R < 0.05:
+            return None, {"ok": False, "reason": f"radius_too_small:{R}"}
+
+        ts_grid = np.linspace(t_lo - 5.0, t_hi + 5.0, 200)
+        ss_grid = hsp(ts_grid)
+        rs_grid = 0.5 * (ss_grid + ts_grid)
+        zs_grid = 0.5 * (ss_grid - ts_grid)
+
+        def _hub_rz_n(t):
+            s = float(hsp(t)); ds = float(hsp(t, 1))
+            r_ = 0.5 * (s + t); z_ = 0.5 * (s - t)
+            dr_ = 0.5 * (ds + 1.0); dz_ = 0.5 * (ds - 1.0)
+            Ln = float(np.hypot(dr_, dz_))
+            nr_, nz_ = -dz_ / max(Ln, 1e-12), dr_ / max(Ln, 1e-12)
+            if nr_ < 0 and nz_ < 0:
+                nr_, nz_ = -nr_, -nz_
+            return r_, z_, nr_, nz_
+
+        def _project_hub(X_world, offset_in=0.03):
+            rr_, th_, zz_ = F.local(X_world[None, :])
+            r0, th0, z0 = float(rr_[0]), float(th_[0]), float(zz_[0])
+            idx = int(np.argmin((rs_grid - r0) ** 2 + (zs_grid - z0) ** 2))
+            t = float(ts_grid[idx])
+            for _ in range(5):
+                s = float(hsp(t)); ds = float(hsp(t, 1))
+                r_ = 0.5 * (s + t); z_ = 0.5 * (s - t)
+                dr_ = 0.5 * (ds + 1.0); dz_ = 0.5 * (ds - 1.0)
+                t -= ((r_ - r0) * dr_ + (z_ - z0) * dz_) / max(dr_ * dr_ + dz_ * dz_, 1e-12)
+            r_, z_, nr_, nz_ = _hub_rz_n(t)
+            Q = F.world(np.array([r_]), np.array([th0]), np.array([z_]))[0]
+            N_ = nr_ * (np.cos(th0) * F.e1 + np.sin(th0) * F.e2) + nz_ * F.u
+            Nu = N_ / max(float(np.linalg.norm(N_)), 1e-12)
+            return Q - offset_in * Nu, Nu
+
+        def _blade_pt_n(sg, p, v):
+            dp = 1e-4; dv = 1e-4
+            pa = np.array([p, p + dp, p]); va = np.array([v, v, v + dv])
+            ra, za = mm.rz(pa, va)
+            tha = spec.camber(pa, va) + spec.sides[sg](pa, va)
+            Pts = F.world(ra, tha, za)
+            P0 = Pts[0]; dPdp = (Pts[1] - P0) / dp; dPdv = (Pts[2] - P0) / dv
+            N_ = np.cross(dPdp, dPdv)
+            N_ /= max(float(np.linalg.norm(N_)), 1e-12)
+            e_th = -np.sin(float(tha[0])) * F.e1 + np.cos(float(tha[0])) * F.e2
+            if float(np.dot(N_, e_th)) * sg < 0:
+                N_ = -N_
+            return P0, N_, dPdp, dPdv
+
+        def _solve_ball(sg, p):
+            P0, nb0, dPdp, _ = _blade_pt_n(sg, p, 0.0)
+            _, nh0 = _project_hub(P0)
+            T = dPdp / max(float(np.linalg.norm(dPdp)), 1e-12)
+            C = P0 + np.linalg.solve(np.vstack([nb0, nh0, T]), np.array([R, R, 0.0]))
+            pb, vb = float(p), 0.15
+            for _ in range(8):
+                for _ in range(4):
+                    Qb, nb, d1, d2 = _blade_pt_n(sg, pb, vb)
+                    diff = C - Qb
+                    G = np.array([[np.dot(d1, d1), np.dot(d1, d2)], [np.dot(d1, d2), np.dot(d2, d2)]])
+                    step = np.linalg.solve(G + 1e-12 * np.eye(2), np.array([np.dot(diff, d1), np.dot(diff, d2)]))
+                    pb += float(step[0]); vb += float(step[1])
+                Qb, nb, _, _ = _blade_pt_n(sg, pb, vb)
+                Qh, nh = _project_hub(C)
+                C = np.linalg.solve(np.vstack([nb, nh, T]),
+                                    np.array([np.dot(Qb, nb) + R, np.dot(Qh, nh) + R, np.dot(P0, T)]))
+            return C, Qb, Qh, pb, vb
+
+        _has_top = getattr(spec, "le_top_rz", None) is not None and len(spec.le_top_rz) >= 2
+        ps = np.linspace(-0.14 if _has_top else -0.06, 1.04, 55)
+        arc_u = np.linspace(0.0, 1.0, 13)
+        fillet_grids, upper_grids = {}, {}
+        for sg in (1, -1):
+            Fgrid = np.zeros((len(ps), len(arc_u), 3))
+            Ugrid = np.zeros((len(ps), 21, 3))
+            for i, p in enumerate(ps):
+                C, Qb, Qh, pb, vb = _solve_ball(sg, p)
+                eb_v = (Qb - C) / max(float(np.linalg.norm(Qb - C)), 1e-12)
+                eh_v = (Qh - C) / max(float(np.linalg.norm(Qh - C)), 1e-12)
+                ang = float(np.arccos(np.clip(np.dot(eb_v, eh_v), -1.0, 1.0)))
+                e_perp = eh_v - np.dot(eh_v, eb_v) * eb_v
+                e_perp /= max(float(np.linalg.norm(e_perp)), 1e-12)
+                for j, u in enumerate(arc_u):
+                    th_a = u * ang
+                    Fgrid[i, j] = C + R * (np.cos(th_a) * eb_v + np.sin(th_a) * e_perp)
+                vs_u = np.linspace(vb, 1.12, 21)
+                Ugrid[i, 0] = Qb
+                p_here = pb + (p - pb) * (np.arange(1, 21) / 20.0)
+                r_, z_ = mm.rz(p_here, vs_u[1:])
+                th_ = spec.camber(p_here, vs_u[1:]) + spec.sides[sg](p_here, vs_u[1:])
+                Ugrid[i, 1:] = F.world(r_, th_, z_)
+            fillet_grids[sg] = Fgrid
+            upper_grids[sg] = Ugrid
+
+        le_diag = {"ok": False, "method": "disabled"}
+        if le_round and getattr(spec, "le_round", None) and spec.le_round.get("rho"):
+            vv_le = np.linspace(0.15, 0.85, 15)
+            rr_le, _ = mm.rz(np.full_like(vv_le, 0.05), vv_le)
+            t_le = (spec.sides[1](np.full_like(vv_le, 0.05), vv_le) - spec.sides[-1](np.full_like(vv_le, 0.05), vv_le)) * rr_le
+            half_t_le = 0.5 * float(np.median(np.abs(t_le)))
+            rho_raw = float(spec.le_round["rho"])
+            rho_clamped = min(rho_raw, 0.85 * half_t_le)
+            if rho_clamped > 0.05:
+                _z_top_fn = (lambda r_: _eval_z_top(spec, r_)) if _has_top else None
+                out_p, out_m, _ = _apply_le_round_and_thickness_cyl(
+                    upper_grids[1][:, 1:, :].copy(), upper_grids[-1][:, 1:, :].copy(),
+                    F, spec.z_le, rho_clamped, True, 0.3 * 2.0 * half_t_le, z_top_fn=_z_top_fn,
+                )
+                upper_grids[1][:, 1:, :] = out_p
+                upper_grids[-1][:, 1:, :] = out_m
+                le_diag = {"ok": True, "method": "sheet_round_clamped", "rho": round(rho_clamped, 4),
+                           "rho_estimated": round(rho_raw, 4), "half_t_le": round(half_t_le, 4)}
+
+        _st_rb = min(float(surf_tol), 2e-3)
+        s_up = {sg: _bspline_surface_raw(upper_grids[sg], tol=_st_rb) for sg in (1, -1)}
+        # Pin fillet j=0 boundary onto s_up's exact VIso(v1) curve so the Qb seam gap is <0.002 mm for every R!
+        for sg in (1, -1):
+            _u1s, _u2s, _v1s, _ = s_up[sg].Bounds()
+            _iso = s_up[sg].VIso(_v1s)
+            _us_iso = np.linspace(_u1s, _u2s, len(ps))
+            for _ii, _uu in enumerate(_us_iso):
+                _pt = _iso.Value(float(_uu))
+                _q_ex = np.array([_pt.X(), _pt.Y(), _pt.Z()])
+                _dq = _q_ex - fillet_grids[sg][_ii, 0]
+                if float(np.linalg.norm(_dq)) < 0.25:
+                    fillet_grids[sg][_ii, 0] = _q_ex
+                    fillet_grids[sg][_ii, 1] += 0.5 * _dq
+        s_fl = {sg: _bspline_surface_raw(fillet_grids[sg], tol=min(float(surf_tol), 1e-3)) for sg in (1, -1)}
+
+        # Verify actual OCCT fillet face curvature radius matches R
+        face_radii = []
+        for sg in (1, -1):
+            s = s_fl[sg]; u1, u2, v1, v2 = s.Bounds()
+            f_tmp = BRepBuilderAPI_MakeFace(s, 1e-6).Face()
+            ad = BRepAdaptor_Surface(f_tmp)
+            for uu in np.linspace(u1 + 0.15 * (u2 - u1), u2 - 0.15 * (u2 - u1), 13):
+                for vv in np.linspace(v1 + 0.25 * (v2 - v1), v2 - 0.25 * (v2 - v1), 3):
+                    pr_ = BRepLProp_SLProps(ad, float(uu), float(vv), 2, 1e-6)
+                    if pr_.IsCurvatureDefined():
+                        km = max(abs(pr_.MaxCurvature()), abs(pr_.MinCurvature()))
+                        if km > 1e-6:
+                            face_radii.append(1.0 / km)
+        r_face_med = float(np.median(face_radii)) if face_radii else None
+
+        def _bnd(s):
+            u1, u2, v1, v2 = s.Bounds()
+            return s.UIso(u1), s.UIso(u2), s.VIso(v1), s.VIso(v2)
+
+        faces = [BRepBuilderAPI_MakeFace(s_up[1], 1e-6).Face(), BRepBuilderAPI_MakeFace(s_up[-1], 1e-6).Face(),
+                 BRepBuilderAPI_MakeFace(s_fl[1], 1e-6).Face(), BRepBuilderAPI_MakeFace(s_fl[-1], 1e-6).Face()]
+        u1p, u2p, v1p, v2p = _bnd(s_up[1]); u1m, u2m, v1m, v2m = _bnd(s_up[-1])
+        fu1p, fu2p, fv1p, fv2p = _bnd(s_fl[1]); fu1m, fu2m, fv1m, fv2m = _bnd(s_fl[-1])
+        faces.append(BRepFill.Face_s(BRepBuilderAPI_MakeEdge(v2p).Edge(), BRepBuilderAPI_MakeEdge(v2m).Edge()))
+
+        bot_p = fillet_grids[1][:, -1, :].copy()
+        bot_m = fillet_grids[-1][:, -1, :].copy()
+        for i in range(len(ps)):
+            _, nhp = _project_hub(bot_p[i], offset_in=0.0)
+            _, nhm = _project_hub(bot_m[i], offset_in=0.0)
+            mid_b = 0.5 * (bot_p[i] + bot_m[i])
+            bot_p[i] = mid_b + 0.35 * (bot_p[i] - mid_b) - 1.0 * nhp
+            bot_m[i] = mid_b + 0.35 * (bot_m[i] - mid_b) - 1.0 * nhm
+        e_fv2p = BRepBuilderAPI_MakeEdge(fv2p).Edge()
+        e_fv2m = BRepBuilderAPI_MakeEdge(fv2m).Edge()
+        c_bot_p = _bspline_curve(bot_p, tol=1e-4)
+        c_bot_m = _bspline_curve(bot_m, tol=1e-4)
+        e_bot_p = BRepBuilderAPI_MakeEdge(c_bot_p).Edge()
+        e_bot_m = BRepBuilderAPI_MakeEdge(c_bot_m).Edge()
+        faces.append(BRepFill.Face_s(e_fv2p, e_bot_p))
+        faces.append(BRepFill.Face_s(e_fv2m, e_bot_m))
+        faces.append(BRepFill.Face_s(e_bot_p, e_bot_m))
+        for cu_p, cf_p, cu_m, cf_m, qp_pt, qm_pt, bp_pt, bm_pt in [
+            (u1p, fu1p, u1m, fu1m, fv2p.Value(fv2p.FirstParameter()), fv2m.Value(fv2m.FirstParameter()),
+             c_bot_p.Value(c_bot_p.FirstParameter()), c_bot_m.Value(c_bot_m.FirstParameter())),
+            (u2p, fu2p, u2m, fu2m, fv2p.Value(fv2p.LastParameter()), fv2m.Value(fv2m.LastParameter()),
+             c_bot_p.Value(c_bot_p.LastParameter()), c_bot_m.Value(c_bot_m.LastParameter())),
+        ]:
+            faces.append(BRepFill.Face_s(BRepBuilderAPI_MakeEdge(cu_p).Edge(), BRepBuilderAPI_MakeEdge(cu_m).Edge()))
+            faces.append(BRepFill.Face_s(BRepBuilderAPI_MakeEdge(cf_p).Edge(), BRepBuilderAPI_MakeEdge(cf_m).Edge()))
+            ep_sk = BRepBuilderAPI_MakeEdge(qp_pt, bp_pt).Edge()
+            em_sk = BRepBuilderAPI_MakeEdge(qm_pt, bm_pt).Edge()
+            faces.append(BRepFill.Face_s(ep_sk, em_sk))
+
+        sew = BRepBuilderAPI_Sewing(1e-1)
+        for f_ in faces:
+            sew.Add(f_)
+        sew.Perform()
+        ex = TopExp_Explorer(sew.SewedShape(), TopAbs_SHELL)
+        if not ex.More():
+            return None, {"ok": False, "reason": "no_shell_from_sewing"}
+        shell_b = TopoDS.Shell_s(ex.Current()) if hasattr(TopoDS, "Shell_s") else TopoDS.Shell(ex.Current())
+        fx = ShapeFix_Solid(BRepBuilderAPI_MakeSolid(shell_b).Solid()); fx.Perform()
+        sol = fx.Solid()
+        gp_v = GProp_GProps(); BRepGProp.VolumeProperties_s(sol, gp_v)
+        if gp_v.Mass() < 0:
+            sol = TopoDS.Solid_s(sol.Reversed()) if hasattr(TopoDS, "Solid_s") else TopoDS.Solid(sol.Reversed())
+        if not bool(BRepCheck_Analyzer(sol).IsValid()) or _count_free_edges(sol) != 0:
+            return None, {"ok": False, "reason": f"invalid_filleted_slab(fe={_count_free_edges(sol)})"}
+
+        # Rotate the axisymmetric envelope by pi so its theta=0 revolution seam never grazes blade 0
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform as _BTrsf
+        from OCP.gp import gp_Trsf as _gpTrsf, gp_Ax1 as _gpAx1, gp_Dir as _gpDir
+        _tr_pi = _gpTrsf(); _tr_pi.SetRotation(_gpAx1(_P(F.a0), _gpDir(*map(float, F.u))), np.pi)
+        _env_rot = _BTrsf(env, _tr_pi, True).Shape()
+        b_trim = _blade_trim_common(sol, _env_rot, log, "rb_blade_trim")
+        if b_trim is None or b_trim.IsNull() or U_volume(b_trim) < 1.0:
+            for _env_try in (_env_rot, env):
+                for _fz in (1e-3, 5e-3, 2e-2):
+                    _cm = BRepAlgoAPI_Common(sol, _env_try)
+                    _cm.SetFuzzyValue(_fz)
+                    _cm.Build()
+                    if _cm.IsDone():
+                        _cand = _cm.Shape()
+                        if _cand is not None and not _cand.IsNull() and U_volume(_cand) >= 1.0:
+                            b_trim = _cand
+                            break
+                if b_trim is not None and not b_trim.IsNull() and U_volume(b_trim) >= 1.0:
+                    break
+        if b_trim is None or b_trim.IsNull() or U_volume(b_trim) < 1.0:
+            return None, {"ok": False, "reason": "empty_trimmed_filleted_blade"}
+        if not bool(BRepCheck_Analyzer(b_trim).IsValid()):
+            sf = ShapeFix_Shape(b_trim); sf.Perform(); b_trim = sf.Shape()
+        b_trim, te_info = _apply_outer_rim_te_trim(b_trim, F, float(spec.r_te), z_te_lo, z_te_hi, log=log)
+        if (b_trim is None or b_trim.IsNull() or U_volume(b_trim) < 1.0
+                or te_info.get("method") == "rollback_invalid_trim"
+                or not bool(BRepCheck_Analyzer(b_trim).IsValid()) or _count_free_edges(b_trim) != 0):
+            return None, {"ok": False, "reason": f"invalid_trimmed_filleted_blade({te_info.get('method')})"}
+        return b_trim, {
+            "ok": True,
+            "radius_mm": round(R, 4),
+            "fillet_face_radius_median_mm": round(r_face_med, 4) if r_face_med is not None else None,
+            "le_round": le_diag,
+            "te_trim": te_info,
+        }
+    except Exception as ex:  # noqa: BLE001
+        return None, {"ok": False, "reason": f"{type(ex).__name__}: {ex}"}
+
+def _fillet_hub_nose_cone_seam(shape, F: Frame, spec: Spec, *, radius_mm: float | None = None,
+                               mesh=None, log=print):
+    """Guarded constant-radius root & nose-cone seam fillet along the blade-to-floor and
+    blade-to-nose junction edges.
+
+    Measures ONE constant root fillet radius from the scan when mesh is supplied (never hard-coded;
+    falls back to caller radius_mm or 0.35 * median_blade_thickness only on synthetic specs without
+    a scan).  The root fillet is structural: if OCCT filleting fails on any blade at the measured
+    constant radius, reports structural_defect=True rather than silently shipping sharp, while
+    guaranteeing a valid closed solid with 0 free edges.
     """
     from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
     from OCP.BRepCheck import BRepCheck_Analyzer
     from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
+    from OCP.BRepLProp import BRepLProp_SLProps
     from OCP.GCPnts import GCPnts_AbscissaPoint
     from OCP.GeomAbs import (
         GeomAbs_BSplineSurface,
@@ -2068,6 +2751,8 @@ def _fillet_hub_nose_cone_seam(shape, F: Frame, spec: Spec, *, radius_mm: float 
         GeomAbs_SurfaceOfRevolution,
         GeomAbs_Torus,
     )
+    from OCP.ShapeAnalysis import ShapeAnalysis_Surface
+    from OCP.ShapeFix import ShapeFix_Shape
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
     from OCP.TopExp import TopExp, TopExp_Explorer
     from OCP.TopoDS import TopoDS
@@ -2079,7 +2764,6 @@ def _fillet_hub_nose_cone_seam(shape, F: Frame, spec: Spec, *, radius_mm: float 
     hub_types = {GeomAbs_SurfaceOfRevolution, GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Torus}
     blade_types = {GeomAbs_BSplineSurface, GeomAbs_Plane}
 
-    # Build edge -> adjacent faces list using OCP.collections (OCP 7.8 safe)
     edge_faces = []
     try:
         from OCP.collections import (
@@ -2091,20 +2775,10 @@ def _fillet_hub_nose_cone_seam(shape, F: Frame, spec: Spec, *, radius_mm: float 
             e = edge_of(ef_map.FindKey(i))
             if BRep_Tool.Degenerated_s(e):
                 continue
-            flist = ef_map.FindFromIndex(i)
-            faces = []
-            it = flist.begin() if hasattr(flist, "begin") else None
-            if it is not None:
-                # fallback-safe iteration via Python iterable protocol on OCP.collections list
-                for f_item in flist:
-                    faces.append(face_of(f_item))
-            else:
-                for f_item in flist:
-                    faces.append(face_of(f_item))
+            faces = [face_of(f_item) for f_item in ef_map.FindFromIndex(i)]
             edge_faces.append((e, faces))
     except Exception:  # noqa: BLE001
-        edges = []
-        faces_per_edge = []
+        edges, faces_per_edge = [], []
         exp_f = TopExp_Explorer(shape, TopAbs_FACE)
         while exp_f.More():
             f = face_of(exp_f.Current())
@@ -2126,16 +2800,34 @@ def _fillet_hub_nose_cone_seam(shape, F: Frame, spec: Spec, *, radius_mm: float 
             exp_f.Next()
         edge_faces = list(zip(edges, faces_per_edge))
 
-    # Optional hub meridian polyline for proximity filtering
+    # Build hub + nose meridian polyline for proximity filtering
     hub_rz = None
+    nose_rz = None
     if getattr(spec, "hub", None) is not None:
         try:
-            hr, hz = spec.hub.at(np.linspace(0.0, 1.0, 100))
+            hr, hz = spec.hub.at(np.linspace(0.0, 1.0, 120))
             hub_rz = np.c_[hr, hz]
         except Exception:  # noqa: BLE001
             hub_rz = None
+    if getattr(spec, "hub_spline", None) is not None and getattr(spec, "hub_t", None):
+        try:
+            hsp = spec.hub_spline
+            t_lo, t_hi = spec.hub_t
+            eye = getattr(spec, "eye", None)
+            zf = float(eye["z_front"]) if (eye and eye.get("z_front") is not None) else float((hsp(t_lo) - t_lo) / 2.0)
+            t_f = t_at_z(hsp, zf, t_lo - 10.0, t_hi)
+            t_le = t_at_z_or_end(hsp, spec.z_le, t_lo - 10.0, t_hi, t_lo)[0]
+            tt_n = np.linspace(t_f, t_le, 80); ss_n = hsp(tt_n)
+            nose_rz = np.c_[(ss_n + tt_n) / 2.0, (ss_n - tt_n) / 2.0]
+        except Exception:  # noqa: BLE001
+            nose_rz = None
+    meridian_rz = (
+        np.vstack([nose_rz, hub_rz]) if (nose_rz is not None and hub_rz is not None)
+        else (hub_rz if hub_rz is not None else nose_rz)
+    )
 
-    picked = []
+    picked_nose = []
+    picked_root = []
     for e, faces in edge_faces:
         if len(faces) < 2:
             continue
@@ -2145,100 +2837,196 @@ def _fillet_hub_nose_cone_seam(shape, F: Frame, spec: Spec, *, radius_mm: float 
             if L < 0.5:
                 continue
             a, b = c.FirstParameter(), c.LastParameter()
-            P = np.array([[c.Value(t).X(), c.Value(t).Y(), c.Value(t).Z()] for t in np.linspace(a, b, 9)])
+            P = np.array([[c.Value(float(t)).X(), c.Value(float(t)).Y(), c.Value(float(t)).Z()] for t in np.linspace(a, b, 9)])
             rr, _, zz = F.local(P)
-            # Exclude constant-(r, z) revolved hub circles
             if (float(rr.max() - rr.min()) + float(zz.max() - zz.min())) < 0.25:
                 continue
-            ftypes = {BRepAdaptor_Surface(f).GetType() for f in faces}
-            if not (ftypes & hub_types and ftypes & blade_types):
-                continue
-            if hub_rz is not None:
-                # Every sampled point along the blade-root seam must lie near the hub meridian
-                dists = np.min(
-                    np.hypot(rr[:, None] - hub_rz[None, :, 0], zz[:, None] - hub_rz[None, :, 1]),
-                    axis=1,
-                )
-                if float(np.max(dists)) > 0.75:
-                    continue
-            picked.append(e)
+            ftypes = [BRepAdaptor_Surface(f).GetType() for f in faces]
+            fset = set(ftypes)
+            # Case 1: blade_side / nose or blade_side / hub revolution edge
+            if (fset & hub_types) and (fset & blade_types):
+                if meridian_rz is not None:
+                    dists = np.min(
+                        np.hypot(rr[:, None] - meridian_rz[None, :, 0], zz[:, None] - meridian_rz[None, :, 1]),
+                        axis=1,
+                    )
+                    if float(np.max(dists)) > 1.0:
+                        continue
+                picked_nose.append((e, faces, L))
+            # Case 2: blade_side / floor root edge (both BSplineSurface, running along the hub meridian)
+            elif len(faces) == 2 and all(ft == GeomAbs_BSplineSurface for ft in ftypes) and L >= 5.0:
+                if hub_rz is not None:
+                    dists = np.min(
+                        np.hypot(rr[:, None] - hub_rz[None, :, 0], zz[:, None] - hub_rz[None, :, 1]),
+                        axis=1,
+                    )
+                    if float(np.max(dists)) > 2.5:
+                        continue
+                picked_root.append((e, faces, L))
         except Exception:  # noqa: BLE001
             continue
 
+    picked_all = [x[0] for x in picked_root] + [x[0] for x in picked_nose]
     vol_before = float(U_volume(shape))
     t_med = _estimate_median_blade_thickness(spec)
     base_free = _count_free_edges(shape)
-    if not picked:
+
+    # Measure minimum surface curvature radius along root edges (diagnostic for rolling-ball feasibility)
+    min_curv_r = None
+    for e, faces, _ in picked_root[:4]:
+        try:
+            c = BRepAdaptor_Curve(e); u0, u1 = c.FirstParameter(), c.LastParameter()
+            for f in faces:
+                s = BRepAdaptor_Surface(f)
+                if s.GetType() != GeomAbs_BSplineSurface:
+                    continue
+                sas = ShapeAnalysis_Surface(s.BSpline())
+                for frac in np.linspace(0.1, 0.9, 9):
+                    pt = c.Value(u0 + frac * (u1 - u0))
+                    uv = sas.ValueOfUV(pt, 1e-4)
+                    pr = BRepLProp_SLProps(s, uv.X(), uv.Y(), 2, 1e-6)
+                    if pr.IsCurvatureDefined():
+                        km = max(abs(pr.MaxCurvature()), abs(pr.MinCurvature()))
+                        if km > 1e-9:
+                            rc = 1.0 / km
+                            if min_curv_r is None or rc < min_curv_r:
+                                min_curv_r = float(rc)
+        except Exception:  # noqa: BLE001
+            continue
+
+    scan_meas = None
+    if mesh is not None and radius_mm is None:
+        meas_edges = [x[0] for x in picked_root] if picked_root else [x[0] for x in picked_nose]
+        scan_meas = _measure_root_fillet_radius(shape, F, spec, mesh, meas_edges, log=log)
+
+    if not picked_all:
         return shape, {
             "applied": False,
+            "status": "defect_no_seam_edges_found",
+            "structural_defect": True,
             "radius_mm": None,
+            "measured_radius_mm": scan_meas.get("measured_radius_mm") if scan_meas else None,
             "edges_selected": 0,
+            "root_edges_selected": 0,
+            "nose_edges_selected": 0,
             "median_blade_thickness_mm": round(t_med, 4),
             "vol_before": round(vol_before, 4),
             "free_edges": int(base_free),
+            "scan_measurement": scan_meas,
             "reason": "no_hub_seam_edges_found",
         }
 
-    r_max = float(np.clip(0.35 * t_med, 0.15, 3.0))
-    r_cand = min(float(radius_mm), r_max) if radius_mm is not None else min(0.5, r_max)
-    ladder = [r for r in (r_cand, 0.6 * r_cand, 0.35 * r_cand) if r >= 0.05]
-    if not ladder:
-        ladder = [max(0.05, r_cand)]
+    # Constant radius: scan-measured median when scan is available (no silent shrinking below target!),
+    # otherwise caller radius_mm or synthetic thickness-scaled fallback.
+    is_scan_measured = bool(scan_meas and scan_meas.get("measured_radius_mm") is not None)
+    if radius_mm is not None:
+        r_target = float(radius_mm)
+        ladder = [r for r in (r_target, 0.6 * r_target, 0.35 * r_target) if r >= 0.05] or [max(0.05, r_target)]
+    elif is_scan_measured:
+        r_target = float(scan_meas["measured_radius_mm"])
+        # Structural metrology rule: keep ONE constant radius within +/-0.1 mm of scan measurement (never silently shrink!)
+        ladder = [r_target]
+    else:
+        r_max = float(np.clip(0.35 * t_med, 0.15, 3.0))
+        r_target = min(0.5, r_max)
+        ladder = [r for r in (r_target, 0.6 * r_target, 0.35 * r_target) if r >= 0.05] or [max(0.05, r_target)]
 
+    def _try_fillet(base_sh, edges_sub, r_val):
+        mk = BRepFilletAPI_MakeFillet(base_sh)
+        for e in edges_sub:
+            mk.Add(float(r_val), e)
+        mk.Build()
+        if not mk.IsDone():
+            sts = [str(mk.StripeStatus(k)).split(".")[-1] for k in range(1, mk.NbContours() + 1)]
+            return None, f"occ_not_done_r_{r_val:.3f}:{sts[:4]}"
+        cand = mk.Shape()
+        if cand is None or cand.IsNull():
+            return None, f"null_shape_r_{r_val:.3f}"
+        if not bool(BRepCheck_Analyzer(cand).IsValid()):
+            sf = ShapeFix_Shape(cand)
+            sf.Perform()
+            cand = sf.Shape()
+        if not bool(BRepCheck_Analyzer(cand).IsValid()):
+            return None, f"brepcheck_invalid_r_{r_val:.3f}"
+        fe = _count_free_edges(cand)
+        if fe != 0:
+            return None, f"free_edges_{fe}_r_{r_val:.3f}"
+        rec = assess_shape(cand)
+        if not rec.get("valid_solid"):
+            return None, f"not_valid_solid_r_{r_val:.3f}"
+        vol_a = float(U_volume(cand))
+        if vol_before > 1e-9 and abs(vol_a - vol_before) / vol_before >= 0.05:
+            return None, f"volume_drift_r_{r_val:.3f}"
+        return (cand, vol_a), "ok"
+
+    log(
+        f"[impeller] root fillet pre-check: {len(picked_root)} root + {len(picked_nose)} nose edges, "
+        f"target r={r_target:.4f} mm, min_root_curv_r={min_curv_r}"
+    )
+    primary_edges = [x[0] for x in picked_root] if picked_root else picked_all
     last_reason = "fillet_not_attempted"
     for r_try in ladder:
         try:
-            mk = BRepFilletAPI_MakeFillet(shape)
-            for e in picked:
-                mk.Add(float(r_try), e)
-            mk.Build()
-            if not mk.IsDone():
-                last_reason = f"occ_not_done_r_{r_try:.3f}"
-                continue
-            cand = mk.Shape()
-            if cand is None or cand.IsNull():
-                last_reason = f"null_shape_r_{r_try:.3f}"
-                continue
-            if not bool(BRepCheck_Analyzer(cand).IsValid()):
-                last_reason = f"brepcheck_invalid_r_{r_try:.3f}"
-                continue
-            fe = _count_free_edges(cand)
-            if fe != 0:
-                last_reason = f"free_edges_{fe}_r_{r_try:.3f}"
-                continue
-            rec = assess_shape(cand)
-            if not rec.get("valid_solid"):
-                last_reason = f"not_valid_solid_r_{r_try:.3f}"
-                continue
-            vol_after = float(U_volume(cand))
-            if vol_before > 1e-9 and abs(vol_after - vol_before) / vol_before >= 0.05:
-                last_reason = f"volume_drift_r_{r_try:.3f}"
-                continue
-            log(f"[impeller] nose-cone/hub seam fillet r={r_try:.3f} mm applied on {len(picked)} edges")
-            return cand, {
-                "applied": True,
-                "radius_mm": round(float(r_try), 4),
-                "edges_selected": len(picked),
-                "median_blade_thickness_mm": round(t_med, 4),
-                "vol_before": round(vol_before, 4),
-                "vol_after": round(vol_after, 4),
-                "free_edges": 0,
-                "reason": "ok",
-            }
+            # Fast 2-edge probe on multi-blade impellers: if a single blade's 2 root edges already fail
+            # BRepCheck/free-edges/volume-drift at r_try, fail fast (~2s) instead of hanging OCCT on 26 edges.
+            if len(primary_edges) > 4:
+                probe_got, probe_reason = _try_fillet(shape, primary_edges[:2], r_try)
+                if probe_got is None:
+                    last_reason = f"probe_2edges_{probe_reason}"
+                    log(f"[impeller] root fillet 2-edge probe failed at r={r_try:.4f} mm: {probe_reason}")
+                    continue
+            got, reason = _try_fillet(shape, primary_edges, r_try)
+            if got is not None:
+                cand, vol_after = got
+                n_filleted = len(primary_edges)
+                log(f"[impeller] constant-radius root fillet r={r_try:.3f} mm applied on {n_filleted} edges")
+                return cand, {
+                    "applied": True,
+                    "status": "ok",
+                    "structural_defect": False,
+                    "radius_mm": round(float(r_try), 4),
+                    "measured_radius_mm": round(float(r_target), 4),
+                    "radius_source": "scan_measured" if is_scan_measured else ("explicit" if radius_mm is not None else "synthetic_fallback"),
+                    "edges_selected": len(picked_all),
+                    "root_edges_selected": len(picked_root),
+                    "nose_edges_selected": len(picked_nose),
+                    "edges_filleted": n_filleted,
+                    "edges_failed": 0,
+                    "median_blade_thickness_mm": round(t_med, 4),
+                    "min_root_surface_curv_radius_mm": round(min_curv_r, 4) if min_curv_r is not None else None,
+                    "vol_before": round(vol_before, 4),
+                    "vol_after": round(vol_after, 4),
+                    "free_edges": 0,
+                    "scan_measurement": scan_meas,
+                    "reason": "ok",
+                }
+            last_reason = reason
         except Exception as ex:  # noqa: BLE001
             last_reason = f"{type(ex).__name__}: {ex}"
 
-    log(f"[impeller] nose-cone/hub seam fillet rolled back ({last_reason}); kept closed solid")
+    log(
+        f"[impeller] DEFECT: constant-radius root/nose fillet r={r_target:.3f} mm failed on "
+        f"{len(picked_all)} selected edges ({last_reason}; min_root_curv_r={min_curv_r}); kept closed solid"
+    )
     return shape, {
         "applied": False,
+        "status": "defect_root_fillet_failed",
+        "structural_defect": True,
         "radius_mm": None,
-        "edges_selected": len(picked),
+        "measured_radius_mm": round(float(r_target), 4),
+        "radius_source": "scan_measured" if is_scan_measured else ("explicit" if radius_mm is not None else "synthetic_fallback"),
+        "edges_selected": len(picked_all),
+        "root_edges_selected": len(picked_root),
+        "nose_edges_selected": len(picked_nose),
+        "edges_filleted": 0,
+        "edges_failed": len(picked_all),
         "median_blade_thickness_mm": round(t_med, 4),
+        "min_root_surface_curv_radius_mm": round(min_curv_r, 4) if min_curv_r is not None else None,
         "vol_before": round(vol_before, 4),
         "free_edges": int(base_free),
+        "scan_measurement": scan_meas,
         "reason": last_reason,
     }
-
 
 
 def _simplify_boundary_curves(shape, tol=1e-3, min_poles=20, max_seg=200, log=lambda *a: None):
@@ -2430,7 +3218,7 @@ def _simplify_boundary_curves(shape, tol=1e-3, min_poles=20, max_seg=200, log=la
 
 
 def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=True, floor=True, floor_delta=0.4,
-          fuse_bench=False, fuse_fast=False, tol=None, nose_fillet=True):
+          fuse_bench=False, fuse_fast=False, tol=None, nose_fillet=True, mesh=None):
     """Hub (revolved profile) + N blades (slab trimmed to the blade envelope, patterned), fused into one
     solid.  Returns (shape, info).  tol: surface approximation tolerance (mm) of the blade / floor
     B-spline sheets; None keeps the 2e-3 default."""
@@ -2459,28 +3247,34 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
     tt = np.linspace(t_f, t_te, 300); ss = hsp(tt)
     hub_rz = np.c_[(ss + tt) / 2, (ss - tt) / 2]          # from the front face to the TE (rim)
     r_f = float(hub_rz[0, 0]); z_te = float(hub_rz[-1, 1])
-    use_floor = floor and getattr(spec, "floor", None) is not None
+    _fam_pre = getattr(spec, "families", None)
+    _is_splitter = bool(_fam_pre and _fam_pre.get("splitter"))
+    _fl_hr = (getattr(spec, "floor", None) or {}).get("h_range")
+    _fl_span = (float(_fl_hr[1]) - float(_fl_hr[0])) if (_fl_hr and len(_fl_hr) == 2) else 0.0
+    _use_rb_root_fillet = bool(nose_fillet and (not _is_splitter) and hsp is not None and (not floor or getattr(spec, "floor", None) is None or _fl_span < 0.8))
+    use_floor = floor and getattr(spec, "floor", None) is not None and (not _use_rb_root_fillet)
     prof_plain = [("line", (rb, 0.0), (spec.r_te, 0.0)),
                   ("line", (spec.r_te, 0.0), (spec.r_te, z_te)),
                   ("curve", hub_rz[::-1]),
                   ("line", (r_f, zf), (rb, zf)),
                   ("line", (rb, zf), (rb, 0.0))]
     if use_floor:
-        # bladed part of the hub lowered by delta (along the mer-map v direction); the per-passage floor
-        # slabs put the real floor back on top.  The step at the LE plane and the rim lie in the plane
-        # z = z_le and on the cylinder r = r_te, which the blade envelope trims to exactly.
+        # Smoothly transition hub from the revolved nose (v=0 for p<=0) into the lowered bladed hub
+        # (v=-floor_delta for p>=0.04) as one continuous curve, eliminating the coplanar eye-plane step.
         mm_ = spec.mermap(); pp = np.linspace(1.0, 0.0, 300)
         hr_, hz_ = spec.hub.at(pp); sr_, sz_ = spec.shroud.at(pp); L_ = np.hypot(sr_ - hr_, sz_ - hz_)
-        lo_r, lo_z = mm_.rz(pp, -floor_delta / L_)
+        u_h = np.clip(pp / 0.04, 0.0, 1.0)
+        w_h = u_h * u_h * (3.0 - 2.0 * u_h)
+        lo_r, lo_z = mm_.rz(pp, -(floor_delta * w_h) / L_)
         lowered = np.c_[lo_r, lo_z]
         t_le = t_at_z_or_end(hsp, spec.z_le, t_lo - 10, spec.hub_t[1], t_lo)[0]
         tt2 = np.linspace(t_f, t_le, 200); ss2 = hsp(tt2)
         nose = np.c_[(ss2 + tt2) / 2, (ss2 - tt2) / 2]            # front face -> LE (not lowered)
+        # Join nose[::-1] onto lowered smoothly (skip duplicate endpoint at p=0)
+        hub_cont = np.vstack([lowered[:-1], nose[::-1]])
         prof = [("line", (rb, 0.0), (spec.r_te, 0.0)),
-                ("line", (spec.r_te, 0.0), tuple(lowered[0])),
-                ("curve", lowered),
-                ("line", tuple(lowered[-1]), tuple(nose[-1])),
-                ("curve", nose[::-1]),
+                ("line", (spec.r_te, 0.0), tuple(hub_cont[0])),
+                ("curve", hub_cont),
                 ("line", (r_f, zf), (rb, zf)),
                 ("line", (rb, zf), (rb, 0.0))]
     else:
@@ -2504,14 +3298,31 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
     # below it), so the blade's eye-plane top ends inside the hub where it is still full thickness
     t_le = t_at_z_or_end(hsp, spec.z_le, t_lo - 10, spec.hub_t[1], t_lo)[0]
     r_hub_le = float((hsp(t_le) + t_le) / 2)
-    r_in = max(rb + 0.3, r_hub_le - 1.0)
-    env = _revolve_profile(F, [("line", (r_in, 0.3), (spec.r_te, 0.3)),
-                               ("line", (spec.r_te, 0.3), tuple(sh[-1])),
-                               ("curve", sh[::-1]),
-                               ("line", tuple(sh[0]), (r_in, spec.z_le)),
-                               ("line", (r_in, spec.z_le), (r_in, 0.3))])
+    top_rz = getattr(spec, "le_top_rz", None)
+    if top_rz is not None and len(top_rz) >= 3:
+        top_pts = np.asarray(top_rz, float).copy()
+        top_pts[0] = sh[0]
+        r_in = max(rb + 0.3, float(top_pts[-1, 0]))
+        top_pts[-1, 0] = r_in
+        # Split flat outer LE span (line) from inner rising segment (curve) to prevent collinear knot pileup
+        if len(top_pts) >= 4 and abs(float(top_pts[1, 1]) - float(top_pts[0, 1])) < 1e-3:
+            top_segs = [("line", tuple(sh[0]), tuple(top_pts[1])), ("curve", top_pts[1:])]
+        else:
+            top_segs = [("curve", top_pts)]
+        env = _revolve_profile(F, [("line", (r_in, 0.3), (spec.r_te, 0.3)),
+                                   ("line", (spec.r_te, 0.3), tuple(sh[-1])),
+                                   ("curve", sh[::-1]),
+                                   *top_segs,
+                                   ("line", tuple(top_pts[-1]), (r_in, 0.3))])
+    else:
+        r_in = max(rb + 0.3, r_hub_le - 1.0)
+        env = _revolve_profile(F, [("line", (r_in, 0.3), (spec.r_te, 0.3)),
+                                   ("line", (spec.r_te, 0.3), tuple(sh[-1])),
+                                   ("curve", sh[::-1]),
+                                   ("line", tuple(sh[0]), (r_in, spec.z_le)),
+                                   ("line", (r_in, spec.z_le), (r_in, 0.3))])
     _COMMON_LAST["method"] = None
-    blade, le_info = _blade(spec, env, rb, le_round, log, surf_tol=surf_tol)
+    blade, le_info = _blade(spec, env, rb, le_round and (not _use_rb_root_fillet), log, surf_tol=surf_tol)
     trim_method = _COMMON_LAST["method"]
     slab_valid = bool(le_info.pop("slab_valid", True))
     blade_reg_info = le_info.pop("blade_regularization", None)
@@ -2523,6 +3334,64 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
     z_te_hi = max(zf, float(sh[:, 1].max()), float(spec.z_le)) + 10.0
     blade, te_trim_info = _apply_outer_rim_te_trim(blade, F, float(spec.r_te), z_te_lo, z_te_hi, log=log)
     log(f"[impeller] blade trimmed ({time.time() - t0:.1f}s)")
+    _rb_fillet_done = None
+    if _use_rb_root_fillet:
+        # Measure constant root fillet radius from scan across all 2*N roots (never hard-coded!)
+        _ax_m = gp_Ax1(_P(F.a0), gp_Dir(*map(float, F.u)))
+        _scan_m = None
+        if mesh is not None:
+            try:
+                from OCP.TopExp import TopExp as _TE_m
+                from OCP.TopAbs import TopAbs_EDGE as _TA_E, TopAbs_FACE as _TA_F
+                from OCP.BRep import BRep_Tool as _BT_m
+                from OCP.BRepAdaptor import BRepAdaptor_Curve as _BAC_m, BRepAdaptor_Surface as _BAS_m
+                from OCP.GCPnts import GCPnts_AbscissaPoint as _GAP_m
+                from OCP.GeomAbs import GeomAbs_BSplineSurface as _GA_BS, GeomAbs_SurfaceOfRevolution as _GA_RV
+                from OCP.TopoDS import TopoDS as _TD_m
+                from OCP.collections import IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as _EF_m
+                _blades_sharp = _pattern_indexed(_ax_m, spec.N, lambda _k: blade)
+                _hb_all = BRepAlgoAPI_Fuse(hub, _blades_sharp).Shape()
+                _ef1 = _EF_m(); _TE_m.MapShapesAndAncestors_s(_hb_all, _TA_E, _TA_F, _ef1)
+                _all_2N = []
+                for _ii in range(1, _ef1.Extent() + 1):
+                    _ee = _TD_m.Edge_s(_ef1.FindKey(_ii)) if hasattr(_TD_m, "Edge_s") else _TD_m.Edge(_ef1.FindKey(_ii))
+                    if _BT_m.Degenerated_s(_ee):
+                        continue
+                    _ffs = [_TD_m.Face_s(_ff) if hasattr(_TD_m, "Face_s") else _TD_m.Face(_ff) for _ff in _ef1.FindFromIndex(_ii)]
+                    if len(_ffs) == 2 and {_BAS_m(_ff).GetType() for _ff in _ffs} == {_GA_BS, _GA_RV}:
+                        _cc = _BAC_m(_ee); _LL = float(_GAP_m.Length_s(_cc))
+                        _pm = _cc.Value(0.5 * (_cc.FirstParameter() + _cc.LastParameter()))
+                        _rm_, _, _zm_ = F.local(np.array([[_pm.X(), _pm.Y(), _pm.Z()]]))
+                        if _LL > 15.0 and float(np.min(np.hypot(_rm_[0] - hub_rz[:, 0], _zm_[0] - hub_rz[:, 1]))) < 1.0:
+                            _all_2N.append(_ee)
+                if _all_2N:
+                    _scan_m = _measure_root_fillet_radius(_hb_all, F, spec, mesh, _all_2N, log=log)
+            except Exception as _ex_m:  # noqa: BLE001
+                log(f"[impeller] rolling-ball scan radius measurement failed: {_ex_m}")
+        _is_sc = bool(_scan_m and _scan_m.get("measured_radius_mm") is not None)
+        if _is_sc:
+            _r_rb = float(_scan_m["measured_radius_mm"])
+        else:
+            _t_med_rb = _estimate_median_blade_thickness(spec)
+            _r_rb = min(0.5, float(np.clip(0.35 * _t_med_rb, 0.15, 3.0)))
+        _b_rb, _rb_diag = _build_rolling_ball_filleted_blade(
+            spec, _r_rb, env, F, z_te_lo, z_te_hi, le_round=le_round, surf_tol=surf_tol, log=log
+        )
+        if _b_rb is not None and _rb_diag.get("ok"):
+            blade = _b_rb
+            if _rb_diag.get("le_round"):
+                le_info = _rb_diag["le_round"]
+            if _rb_diag.get("te_trim"):
+                te_trim_info = _rb_diag["te_trim"]
+            _rb_fillet_done = {
+                "r_target": _r_rb,
+                "is_scan": _is_sc,
+                "scan_meas": _scan_m,
+                "diag": _rb_diag,
+            }
+            log(f"[impeller] exact constant-radius rolling-ball root fillet r={_r_rb:.4f} mm built (face med={_rb_diag.get('fillet_face_radius_median_mm')} mm)")
+        else:
+            log(f"[impeller] rolling-ball root fillet blade build failed ({_rb_diag.get('reason')}); falling back to post-fuse fillet")
     fslab = None
     if use_floor:
         _substep("floor_slab", log)
@@ -2596,6 +3465,10 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
         if fuse_fast:
             from .fuse_fast import fuse_shapes
             shape_f, how = fuse_shapes(base, blades, fast=True)
+            if shape_f is None or shape_f.IsNull() or U.volume(shape_f) < U.volume(base) + 0.5 * U.volume(blade):
+                log("[impeller] fuse_fast dropped blades; retrying classic BRepAlgoAPI_Fuse")
+                shape_f = BRepAlgoAPI_Fuse(base, blades).Shape()
+                how = "classic_fallback"
         else:
             shape_f = BRepAlgoAPI_Fuse(base, blades).Shape()
             how = "classic"
@@ -2612,11 +3485,57 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
         un = ShapeUpgrade_UnifySameDomain(shape, True, True, False); un.Build(); shape = un.Shape()
       except Exception as e:  # noqa: BLE001
         log(f"[impeller] unify skipped: {e}")
-    if nose_fillet and bool(BRepCheck_Analyzer(shape).IsValid()):
-        shape, nose_fillet_info = _fillet_hub_nose_cone_seam(shape, F, spec, log=log)
+    if _rb_fillet_done is not None and bool(BRepCheck_Analyzer(shape).IsValid()) and U.count(shape, TopAbs_SOLID) == 1:
+        from .hybrid_export import _count_free_edges as _cfe_rb
+        _fe_rb = _cfe_rb(shape)
+        _r_t = float(_rb_fillet_done["r_target"])
+        _r_fm = _rb_fillet_done["diag"].get("fillet_face_radius_median_mm")
+        _r_ok = (_r_fm is None) or (abs(float(_r_fm) - _r_t) <= 0.1)
+        if _fe_rb == 0 and _r_ok:
+            nose_fillet_info = {
+                "applied": True,
+                "status": "ok",
+                "structural_defect": False,
+                "method": "rolling_ball_constant_radius",
+                "radius_mm": round(_r_t, 4),
+                "measured_radius_mm": round(_r_t, 4),
+                "fillet_face_radius_median_mm": _r_fm,
+                "radius_source": "scan_measured" if _rb_fillet_done["is_scan"] else "synthetic_fallback",
+                "edges_selected": int(2 * spec.N),
+                "root_edges_selected": int(2 * spec.N),
+                "nose_edges_selected": 0,
+                "edges_filleted": int(2 * spec.N),
+                "edges_failed": 0,
+                "median_blade_thickness_mm": round(_estimate_median_blade_thickness(spec), 4),
+                "vol_after": round(float(U.volume(shape)), 4),
+                "free_edges": 0,
+                "scan_measurement": _rb_fillet_done["scan_meas"],
+                "reason": "ok",
+            }
+        else:
+            nose_fillet_info = {
+                "applied": False,
+                "status": "defect_root_fillet_failed",
+                "structural_defect": True,
+                "method": "rolling_ball_constant_radius",
+                "radius_mm": None,
+                "measured_radius_mm": round(_r_t, 4),
+                "fillet_face_radius_median_mm": _r_fm,
+                "edges_selected": int(2 * spec.N),
+                "root_edges_selected": int(2 * spec.N),
+                "edges_filleted": 0,
+                "edges_failed": int(2 * spec.N),
+                "free_edges": int(_fe_rb),
+                "scan_measurement": _rb_fillet_done["scan_meas"],
+                "reason": f"rb_post_fuse_check_failed(fe={_fe_rb},face_r={_r_fm})",
+            }
+    elif nose_fillet and bool(BRepCheck_Analyzer(shape).IsValid()):
+        shape, nose_fillet_info = _fillet_hub_nose_cone_seam(shape, F, spec, mesh=mesh, log=log)
     else:
         nose_fillet_info = {
             "applied": False,
+            "status": "disabled" if not nose_fillet else "base_shape_invalid",
+            "structural_defect": False,
             "reason": "disabled" if not nose_fillet else "base_shape_invalid",
         }
     curve_tol = min(1e-3, 0.5 * surf_tol) if surf_tol > 0 else 1e-3
@@ -2629,6 +3548,7 @@ def build(spec: Spec, bore_d, z_front=None, log=print, unify=False, le_round=Tru
                                            if fslab is not None else None),
             "blade_regularization": blade_reg_info,
             "nose_cone_fillet": nose_fillet_info,
+            "root_fillet": nose_fillet_info,
             "te_trim": te_trim_info,
             "boundary_curve_simplification": curve_simp_info,
             "seconds": round(time.time() - t0, 1), "tol": surf_tol,
