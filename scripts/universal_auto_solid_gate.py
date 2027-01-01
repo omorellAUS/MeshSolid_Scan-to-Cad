@@ -438,7 +438,7 @@ def _surface_distance(points, mesh):
             dv, _ = cKDTree(np.asarray(mesh.vertices, float)).query(points)
             return np.asarray(dv, float)
     try:
-        _cp, d, _tid = trimesh.proximity.closest_point(mesh, points)
+        d = _chunked_trimesh_distance(points, mesh)
         return np.abs(np.asarray(d, float))
     except Exception:  # noqa: BLE001  (e.g. proximity backend missing) -> vertex KD-tree fallback
         from scipy.spatial import cKDTree
