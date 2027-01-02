@@ -79,7 +79,7 @@ def _export_mesh_body(body, path):
         tris = triangles_from_polygon_mesh(coords, _arr("triangleNodeIndices", "triangleCount"),
                                            _arr("quadNodeIndices", "quadCount"),
                                            _arr("polygonNodeIndices", "polygonCount"),
-                                           _arr("polygonNodeCounts", "polygonCount"))
+                                           _arr("nodeCountPerPolygon", "polygonCount"))
     except Exception:
         tris = []
     if not tris:                                    # fall back to the display mesh (always triangles)
