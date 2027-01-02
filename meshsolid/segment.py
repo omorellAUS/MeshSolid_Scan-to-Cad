@@ -287,8 +287,10 @@ def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 
     curved_kinds = ("cylinder", "cone", "sphere", "torus")
     flat_spread_deg = min(4.0, sp.normal_deg * 0.25)
     for c in np.unique(lab):
-        if early_stop_reason is not None:
-            break
+        # the sliver streak is per sharp component: a streak of small fillets inside one smooth
+        # component must not skip later components (sharp-edged faces of the same part)
+        sliver_streak = 0
+        component_stop = False
         if sp.max_regions > 0 and len(prims) >= sp.max_regions:
             early_stop_reason = "max_regions"
             break
@@ -319,7 +321,7 @@ def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 
         allowed[comp] = True
         empty_rounds = 0
         for _ in range(sp.max_iters):
-            if early_stop_reason is not None:
+            if early_stop_reason == "max_regions" or component_stop:
                 break
             if t_stop is not None and _time.time() > t_stop:
                 budget_hit = True
@@ -393,12 +395,15 @@ def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 
                 sliver_streak = 0
             if sp.freeform_sliver_streak > 0 and sliver_streak >= sp.freeform_sliver_streak:
                 early_stop_reason = "freeform_diminishing_returns"
+                component_stop = True
                 break
     _relax(g, label, prims, sp)
     n_simpl, n_abs = _consolidate(g, label, prims, sp)
     n_merged = _merge_small(g, label, prims, sp, total)
     regions, label = _make_regions(g, label, prims, sp)
-    info = {"sharp_edges": n_sharp, "sharp_components": int(lab.max() + 1),
+    regions, label, n_degen = _split_degenerate_cylinders(g, regions, label, sp)
+    info = {"sharp_edges": n_sharp,
+            "degenerate_cylinders_split": n_degen, "sharp_components": int(lab.max() + 1),
             "small_regions_merged": n_merged,
             "regions_simplified": n_simpl, "regions_absorbed": n_abs,
             "unassigned_faces": int((label < 0).sum()),
@@ -410,6 +415,70 @@ def segment(mesh: trimesh.Trimesh, sp: SegParams | None = None, rng_seed: int = 
             "seed_fits_skipped": int(seed_fits_skipped),
             "primitive_area_frac": float(g.area[label >= 0].sum() / total) if total > 0 else 0.0}
     return regions, label, info
+
+
+# Degenerate-support cylinder guard. A cylinder is fixed by its rulings: a tessellated cylinder
+# carries many narrow facet strips whose vertex normals follow the surface. A large planar datum
+# with small bevel strips below sharp_deg (05_chamfer_datum: 18 deg bevels on the X=80 datum) is one
+# smooth component whose few vertices lie exactly on a circle, so a cylinder fits with rms ~0 while
+# the area-weighted vertex normals disagree with it (normal_err_deg 8.19). Such a region is split
+# back into its planar strips.
+DEGEN_CYL_NORMAL_DEG = 5.5    # genuine exact cylinders: <= 4.70 deg (13-gon full cylinder, just under sharp_deg)
+DEGEN_CYL_RMS_MM = 1e-4       # vertex rms of an exact (CAD) fit; noisy scan cylinders are >= ~0.004 mm
+DEGEN_CYL_MAX_STRIPS = 6
+DEGEN_CYL_AREA_RATIO = 3.0    # uniform coarse fillets/arcs have equal strips (ratio 1.0) and are kept
+DEGEN_CYL_COPLANAR_DEG = 0.5
+
+
+def _coplanar_strips(g, faces):
+    """Connected groups of faces joined by edges with dihedral <= DEGEN_CYL_COPLANAR_DEG."""
+    fs = [int(f) for f in faces]
+    parent = {f: f for f in fs}
+
+    def find(x):
+        while parent[x] != x:
+            x = parent[x]
+        return x
+
+    fset = set(fs)
+    for f in fs:
+        for n, ang in g.nb[f]:
+            if n in fset and ang <= DEGEN_CYL_COPLANAR_DEG:
+                parent[find(f)] = find(n)
+    groups = {}
+    for f in fs:
+        groups.setdefault(find(f), []).append(f)
+    return [np.array(sorted(v), int) for v in groups.values()]
+
+
+def _split_degenerate_cylinders(g, regions, label, sp):
+    """Split cylinder regions with degenerate planar-strip support into one plane region per strip."""
+    out = []
+    new = label.copy()
+    n_split = 0
+    for r in regions:
+        p = r.primitive
+        strips = None
+        if (p is not None and p.kind == "cylinder" and np.isfinite(p.rms) and p.rms <= DEGEN_CYL_RMS_MM
+                and p.normal_err_deg > DEGEN_CYL_NORMAL_DEG):
+            cl = _coplanar_strips(g, r.faces)
+            if 2 <= len(cl) <= DEGEN_CYL_MAX_STRIPS:
+                areas = np.array([g.area[c].sum() for c in cl])
+                if areas.min() > 0 and areas.max() / areas.min() >= DEGEN_CYL_AREA_RATIO:
+                    planes = [fit_region(g, c, "plane") for c in cl]
+                    if all(q is not None and q.max_err <= sp.tol for q in planes):
+                        strips = list(zip(cl, planes))
+        if strips is None:
+            nid = len(out)
+            new[r.faces] = nid
+            out.append(Region(nid, r.faces, p, r.area, r.confidence, r.flags))
+            continue
+        n_split += 1
+        for c, q in strips:
+            nid = len(out)
+            new[c] = nid
+            out.append(Region(nid, c, q, float(g.area[c].sum())))
+    return out, new, n_split
 
 
 def _explains(g, prim, faces, tol, cosmin):

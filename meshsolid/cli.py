@@ -48,57 +48,313 @@ def _keep_job_file(path: Path) -> bool:
     return False
 
 
-def prune_job_folder(report_path, preview_path=None, deviation_ply_path=None):
-    """Drop copied meshes, deviation PLY and the heartbeat.
+_MESH_EXTS = (".stl", ".obj", ".ply", ".3mf")
 
-    STEP, reports, logs and the preview PNG stay. A shared batch folder (more than one
-    report) only drops this run's deviation ply and heartbeat."""
+
+def _path_key(path) -> str:
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def _refuse_prune(path, reason: str) -> bool:
+    print(f"prune refused: {path} ({reason})", file=sys.stderr, flush=True)
+    return False
+
+
+def _stream_log_files():
+    """Regular files behind stdin/stdout/stderr and active logging file handlers.
+
+    File identity is kept as well as the path, which also protects redirected files on
+    platforms where the operating system does not expose the descriptor's name.
+    """
+    import logging
+    import stat
+
+    paths, identities = [], set()
+    streams = [sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__, sys.stdin]
+    fds = {0, 1, 2}
+    for stream in streams:
+        if stream is None:
+            continue
+        name = getattr(stream, "name", None)
+        if isinstance(name, (str, os.PathLike)) and name:
+            try:
+                if Path(name).is_file():
+                    paths.append(Path(name))
+            except OSError:
+                pass
+        try:
+            fds.add(stream.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+
+    logger_objects = [logging.getLogger()] + [
+        lg for lg in list(logging.Logger.manager.loggerDict.values()) if isinstance(lg, logging.Logger)
+    ]
+    for lg in logger_objects:
+        for handler in lg.handlers:
+            base = getattr(handler, "baseFilename", None)
+            if base:
+                paths.append(Path(base))
+
+    for fd in fds:
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        identities.add((st.st_dev, st.st_ino))
+        name = None
+        try:
+            if os.path.isdir("/proc/self/fd"):
+                name = os.readlink(f"/proc/self/fd/{fd}")
+            elif os.name == "nt":
+                import ctypes
+                import msvcrt
+                from ctypes import wintypes
+
+                fn = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+                fn.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+                fn.restype = wintypes.DWORD
+                buf = ctypes.create_unicode_buffer(32768)
+                n = fn(msvcrt.get_osfhandle(fd), buf, len(buf), 0)
+                if 0 < n < len(buf):
+                    name = buf.value
+                    if name.startswith("\\\\?\\UNC\\"):
+                        name = "\\\\" + name[8:]
+                    elif name.startswith("\\\\?\\"):
+                        name = name[4:]
+            elif sys.platform == "darwin":
+                import fcntl
+
+                raw = fcntl.fcntl(fd, 50, b"\0" * 1024)  # F_GETPATH
+                name = raw.split(b"\0", 1)[0].decode(sys.getfilesystemencoding())
+        except (OSError, ValueError, ImportError, AttributeError):
+            name = None
+        if name and os.path.isabs(name):
+            paths.append(Path(name))
+    return paths, identities
+
+
+def _snapshot_job_files(report_path):
+    """Names and fingerprints present before this CLI run. None means snapshot failed."""
+    if not report_path:
+        return {}
+    folder = Path(report_path).parent
+    try:
+        if not folder.exists():
+            return {}
+        return {p.name: _file_fingerprint(p) for p in folder.iterdir()}
+    except OSError:
+        return None
+
+
+def _file_fingerprint(p: Path):
+    try:
+        st = p.lstat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _job_stems(report: Path, output=None):
+    stems = [report.stem]
+    low = report.name.lower()
+    if low.endswith(".report.json"):
+        stems.append(report.name[:-len(".report.json")])
+    elif low == "report.json":
+        stems.append("report")
+    if output:
+        out = Path(output)
+        try:
+            if out.parent.resolve() == report.parent.resolve():
+                stems.append(out.stem)
+        except OSError:
+            pass
+    return list(dict.fromkeys(s for s in stems if s))
+
+
+def _guarded_prune(path, folder, *, protected, identities, allowed, created):
+    """Delete one file only when every ownership and protection check allows it."""
+    p = Path(path)
+    try:
+        if not p.exists() and not p.is_symlink():
+            return False
+        if p.is_symlink():
+            return _refuse_prune(p, "symbolic link")
+        if not p.is_file():
+            return False
+        resolved = p.resolve()
+        key = os.path.normcase(str(resolved))
+        st = p.stat()
+        if key in protected or (st.st_dev, st.st_ino) in identities:
+            return _refuse_prune(p, "protected input, output or log")
+
+        root = Path(folder).resolve()
+        in_job = resolved.parent == root and p.parent.resolve() == root
+        if not in_job:
+            return _refuse_prune(p, "outside the job folder and its scratch directories")
+
+        was_created = key in created
+        if p.suffix.lower() in _MESH_EXTS or resolved.suffix.lower() in _MESH_EXTS:
+            if not was_created:
+                return _refuse_prune(p, "mesh file was not created by this run")
+        if key not in allowed or not was_created:
+            return _refuse_prune(p, "not a known intermediate of this run")
+        low = resolved.name.lower()
+        if low.endswith((".step", ".stp", ".log", ".out")):
+            return _refuse_prune(p, "STEP or log file")
+        p.unlink()
+        return True
+    except (OSError, RuntimeError, ValueError) as ex:
+        return _refuse_prune(p, f"{type(ex).__name__}: {ex}")
+
+
+def prune_job_folder(report_path, preview_path=None, deviation_ply_path=None, *,
+                     input_path=None, output_path=None, protected_paths=(),
+                     before=None, run_tracked=False):
+    """Drop this job's copied meshes, deviation PLY and heartbeat by exact name.
+
+    STEP, reports, logs and the preview PNG stay. The CLI passes a snapshot taken before
+    the run, so only intermediates created or rewritten by that run are removed.
+    Direct calls without a snapshot keep the exact-name legacy contract for one job.
+    """
     if not report_path:
         return []
     report = Path(report_path)
     folder = report.parent
     if not folder.is_dir():
         return []
+
+    protected_list = [report, preview_path, input_path, output_path, *protected_paths]
+    from .manifest import manifest_path_for
+    protected_list.append(manifest_path_for(report_path))
+    try:
+        saved = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        saved = None
+    if isinstance(saved, dict):
+        for field in ("input", "merge", "step", "manifest_path", "preview_png"):
+            value = saved.get(field)
+            if isinstance(value, str) and value:
+                protected_list.append(value)
+
+    stream_paths, identities = _stream_log_files()
+    protected_list.extend(stream_paths)
+    protected = set()
+    try:
+        for value in protected_list:
+            if value:
+                protected.add(_path_key(value))
+                st = Path(value).stat() if Path(value).exists() else None
+                if st is not None:
+                    identities.add((st.st_dev, st.st_ino))
+    except (OSError, RuntimeError, ValueError) as ex:
+        _refuse_prune(folder, f"could not resolve protected paths: {ex}")
+        return []
+
     def keep(p: Path) -> bool:
         try:
-            if p.resolve() == report.resolve():
-                return True
+            if _path_key(p) in protected:
+                return p.name.lower().endswith(".json") or _keep_job_file(p)
         except OSError:
             pass
         return _keep_job_file(p)
 
+    try:
+        entries = list(folder.iterdir())
+    except OSError as ex:
+        _refuse_prune(folder, str(ex))
+        return []
     reports = [
-        p for p in folder.iterdir()
-        if p.is_file() and keep(p) and p.suffix.lower() == ".json"
-        and "manifest" not in p.name.lower()
+        p for p in entries
+        if p.is_file() and (p.name == report.name or keep(p)) and p.suffix.lower() == ".json"
+        and "manifest" not in p.name.lower() and "heartbeat" not in p.name.lower()
     ]
     single = len(reports) <= 1
-    deleted = []
-    targets = []
-    if single:
-        targets = [p for p in folder.iterdir() if p.is_file() and not keep(p)]
-    else:
-        # Shared batch folder: only this run's deviation ply and heartbeat. Previews stay
-        # for the same reason as a single job folder (the review reads them).
-        if deviation_ply_path:
-            targets.append(Path(deviation_ply_path))
-        targets.append(Path(str(report.with_suffix(".heartbeat.json"))))
-        targets.append(Path(str(report.with_suffix(".stage"))))
+
+    heartbeat = Path(str(report.with_suffix(".heartbeat.json")))
+    stage = Path(str(report.with_suffix(".stage")))
+    status_files = [
+        heartbeat, stage,
+        Path(str(heartbeat) + ".tmp"),
+        Path(str(stage) + ".tmp"),
+        Path(str(report) + ".tmp"),
+    ]
+    targets = list(status_files)
+    explicit_deviation = Path(deviation_ply_path) if deviation_ply_path else None
+    if explicit_deviation is not None:
+        targets.append(explicit_deviation)
+
+    stems = _job_stems(report, output_path)
+    if single or run_tracked:
+        for stem in stems:
+            targets.append(folder / f"{stem}.deviation.ply")
+            for ext in _MESH_EXTS:
+                targets.append(folder / f"{stem}{ext}")
+        # Legacy direct callers used this exact name for a copied mesh. The CLI never
+        # treats it as an intermediate unless its own job names derive to the same file.
+        if single and not run_tracked:
+            targets.append(folder / "mesh.stl")
+
+    allowed = set()
+    created = set()
+    unique = []
     seen = set()
     for p in targets:
-        key = str(p)
-        if key in seen or not p.is_file():
-            continue
-        if p.resolve().parent != folder.resolve() and not single:
-            # named intermediates may sit beside the report; don't follow a path outside the folder
-            if p.parent.resolve() != folder.resolve():
-                continue
-        seen.add(key)
         try:
-            p.unlink()
-            deleted.append(str(p))
+            # Keep lexical identity for symlinks so two links are not silently merged.
+            lexical = str(p.parent.resolve() / p.name)
+            key = _path_key(p)
+        except (OSError, RuntimeError, ValueError):
+            _refuse_prune(p, "could not resolve path")
+            continue
+        if lexical in seen:
+            continue
+        seen.add(lexical)
+        unique.append(p)
+        if p.is_symlink() or not p.is_file():
+            continue
+        allowed.add(key)
+        if not run_tracked:
+            created.add(key)
+        elif before is not None:
+            if p.name not in before:
+                created.add(key)
+            elif p in status_files:
+                # This run rewrote one of its exact status artifacts.
+                if before[p.name] != _file_fingerprint(p):
+                    created.add(key)
+
+    deleted = []
+    for p in unique:
+        if p.is_symlink() or p.is_file():
+            if _guarded_prune(p, folder, protected=protected, identities=identities,
+                              allowed=allowed, created=created):
+                deleted.append(str(p))
+
+    # Directory listing is used only to report files that were left alone.
+    handled_resolved = set()
+    for p in unique:
+        try:
+            handled_resolved.add(os.path.abspath(p))
         except OSError:
             pass
+    for p in entries:
+        if os.path.abspath(p) in handled_resolved:
+            continue
+        try:
+            if not p.is_symlink() and not p.is_file():
+                continue
+            if p.is_symlink():
+                _refuse_prune(p, "symbolic link")
+            elif _path_key(p) in protected:
+                if not _keep_job_file(p) and _path_key(p) != _path_key(report):
+                    _refuse_prune(p, "protected input, output or log")
+            elif not _keep_job_file(p):
+                _refuse_prune(p, "not a known intermediate of this run")
+        except (OSError, RuntimeError, ValueError):
+            _refuse_prune(p, "could not resolve path")
     return deleted
 
 
@@ -224,6 +480,10 @@ def build_parser():
                     help="turned revolves the scan's axial section and is opt-in; a non-axisymmetric part falls back to auto. "
                          "prismatic plans sections and extrudes them, then uses auto if the part is not prismatic. "
                          "split_and_keep counts connected bodies, then uses auto. auto stays the default.")
+    ap.add_argument("--route", choices=["auto", "freeform", "analytic"], default="auto",
+                    help="pipeline routing: auto detects closed organic/doubly-curved bodies and routes them to "
+                         "the whole-body B-spline skin; freeform forces the organic skin; analytic forces the "
+                         "standard analytic path.")
     ap.add_argument("--rim-slots", choices=["auto", "on", "off"], default="auto",
                     help="flat-floored end-face pockets open to the rim: auto = cut each confident slot on non-impellers; on a recognised impeller auto does not cut (end-face features go through face_features)")
     ap.add_argument("--balance-cuts", choices=["auto", "on", "off"], default="auto",
@@ -272,6 +532,8 @@ def main(argv=None):
         print("FAILURE:", ex)
         return 2
     _install_timeout_report()
+    original_input = a.input
+    before = _snapshot_job_files(a.report)
     if a.merge:
         from pathlib import Path
         from .merge_scans import MergeError, merge_files
@@ -291,7 +553,7 @@ def main(argv=None):
         meas[k] = float(v)
     # The parser must stay importable without the CAD kernel. The run loads it.
     from .pipeline import Params, run
-    p = Params(tol=a.tol, sharp_deg=a.sharp_deg, round_tol=a.round_tol, do_round=not a.no_round, max_tools=a.max_tools, builder=a.builder, split_bodies=not a.no_split_bodies,
+    p = Params(tol=a.tol, sharp_deg=a.sharp_deg, round_tol=a.round_tol, do_round=not a.no_round, max_tools=a.max_tools, builder=a.builder, route=a.route, split_bodies=not a.no_split_bodies,
                backface_ring=bool(a.backface_ring) or a.backface_ring_mm is not None,
                backface_ring_mm=a.backface_ring_mm,
                balance_cuts=a.balance_cuts, rim_slots=a.rim_slots, gears=a.gears, gear_build=a.gear_build,
@@ -342,7 +604,14 @@ def main(argv=None):
     for tline in ((rep.get("triage_summary") or {}).get("lines") or []):
         print(tline)
     if a.report:
-        deleted = prune_job_folder(a.report, a.preview, a.deviation_ply)
+        protected = [original_input, a.merge, a.parts, rep.get("input"),
+                     rep.get("step"), rep.get("manifest_path")]
+        deleted = prune_job_folder(
+            a.report, a.preview, a.deviation_ply,
+            input_path=a.input, output_path=a.output,
+            protected_paths=[v for v in protected if isinstance(v, (str, os.PathLike)) and v],
+            before=before, run_tracked=True,
+        )
         line = format_prune_line(deleted, a.report)
         if line:
             print(line)

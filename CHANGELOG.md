@@ -1,3 +1,37 @@
+# MeshSolid 2.1.3
+
+Generic shared-edge builder and STAGE3 impeller work merged to wip, published for Fusion 360 testing.
+
+- PR #77 (merge `b17723b`): bound deviation/support-gate memory (libigl closest-point with chunked trimesh fallback).
+- PR #78 (merge `71d9e03`): prune only this run's intermediates and protect user files.
+- PR #79 (merge `db9e80f`): split degenerate datum+bevel cylinder regions into planar strips.
+- PR #80 (merge `77c88df`): GENERIC part profile and basic.stl regression test.
+- PR #82 (merge `0879cd5`): bound unbounded gate surface distance with chunked trimesh.
+- PR #81 (merge `9b69b90`): organic/freeform B-spline skin routing and --route CLI override.
+- Shared-edge builder on wip (`83f0e14`..`cbd275b`): LIGHT_BRACKET builds a valid solid; volume gate split into round-trip drift and reference-mesh delta.
+- PR #83 (`6d05fff`, merge `43e164b`): blade-surface regularisation inside the fit for the final rounded blade (STAGE3 ripple/size).
+- PR #84 (`214d6fc`, merge `679f595`): simplify dense B-spline boundary curves and pcurves (STAGE3 STEP 30.1 -> 13.2 MB).
+- PR #85 (`2a117f9`, `a7b6f2c`, merge `b0442af`): exact constant-radius rolling-ball root fillet on 26/26 STAGE3 roots at the scan-measured median radius (1.7226 mm, no taper); nose junction fix and LE round guard; axis alignment decoupled from blade-fit changes (axis residual 0.0047 mm); smooth LE-round ramp; STEP write precision mode Greatest; pipeline report records step_readback with the pre-write B-Rep volume.
+
+- `fix/2.1.3-organic-routing-gate`: tighten `organic_skin.should_route_organic` with noise-robust sharp-crease planar+cylindrical coverage (`analytic_plane_cyl_frac < 0.25`), global axisymmetry (`revolved_area_frac < 0.85`), and antipodal 10° normal cones (`top3_antipodal_10deg_frac < 0.55`) so machined/revolved parts (bearings, seals, shafts, keyways, pipe elbows, rotated boxes) stay on the analytic/segmentation path while organic bodies (shoe last, deformed ellipsoid) still route organic; cap `_ray_sample_outer_shell` memory via face-count-adaptive ray chunking and `max_rays`; extract `pipeline._run_organic_skin` so `_run_core` keeps a single `_report_step_features` call while organic STEP exports still record `rep["step_features"]` once.
+
+Known STAGE3 status: gate_wrap combined RMS 0.1063 mm, 49.81% within +/-0.05 mm; STEP round-trip volume drift +0.30%. Not yet a passing STAGE3 gate.
+
+- Params.crease_denoise default remains "off".
+
+### Shipped files
+
+- `meshsolid/__init__.py`
+- `meshsolid/build_shared.py`
+- `meshsolid/cli.py`
+- `meshsolid/impeller.py`
+- `meshsolid/impeller_run.py`
+- `meshsolid/occ_util.py`
+- `meshsolid/organic_skin.py`
+- `meshsolid/pipeline.py`
+- `meshsolid/segment.py`
+- `meshsolid/support_gate.py`
+
 # MeshSolid 2.1.2
 
 Telemetry and safety scaffolding in PRs #63–#74. Universal Auto-Solid gates are unmeasured.
