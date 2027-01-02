@@ -372,3 +372,34 @@ def test_uniform_constant_radius_fillet_on_clean_hub_and_blades():
     assert fil_inf["edges_filleted"] == 8
     assert assess_shape(fil_sh)["valid_solid"] is True
     assert _count_free_edges(fil_sh) == 0
+
+
+def test_write_step_precision_mode_greatest_and_readback_volume(tmp_path):
+    """write_step uses Greatest precision mode so STEP readback preserves pre-write volume."""
+    from OCP.Interface import Interface_Static
+    from meshsolid import occ_util as U
+    from meshsolid.solid_check import verify_step_readback
+
+    sp = _make_synthetic_spec()
+    shape, info = I.build(sp, 8.0, log=lambda *a: None, nose_fillet=False)
+    assert info["valid_solid"] is True
+    v_pre = float(U.volume(shape))
+    out_step = tmp_path / "imp_rt.step"
+    U.write_step(shape, out_step)
+    assert Interface_Static.IVal_s("write.precision.mode") == 1
+    rb = verify_step_readback(out_step, expected_volume=v_pre)
+    assert rb["readback_ok"] is True
+    assert rb["expected_volume_mm3"] == v_pre
+    assert rb["volume_drift_ok"] is True
+    assert rb["volume_drift_frac"] < 1e-3
+
+
+def test_impeller_run_populates_step_readback_volume_in_report():
+    """impeller_run records pre-write B-Rep volume via verify_step_readback so gate_wrap round_trip works."""
+    import inspect
+    from meshsolid import impeller_run as IR
+
+    src = inspect.getsource(IR.run_impeller)
+    assert "verify_step_readback" in src
+    assert 'rep["step_readback"]' in src
+    assert "expected_volume=_pre_vol" in src

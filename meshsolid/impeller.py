@@ -888,13 +888,19 @@ def _fit_sides(p, v, dl, side, rr, inner, cells=(60, 28), box=(0.03, 0.97, 0.0, 
     return fits, stats
 
 
-def analyse(mesh, n_axis_iter=6, log=print, diag_dir=None):
+def analyse(mesh, n_axis_iter=12, log=print, diag_dir=None):
     from scipy.interpolate import RectBivariateSpline, interp1d
     mesh, sub = _even_faces(mesh)
     C = np.asarray(mesh.triangles_center); Nn = np.asarray(mesh.face_normals); A = np.asarray(mesh.area_faces)
     F, finfo = find_frame(C, Nn, A)
     info = {"frame": finfo, "axis_corrections": [], "subdivided_to_mm": sub}
+    _axis_converged = False
+    _axis_damp = 0.5
+    _axis_tol_mm = 0.005
     for it in range(n_axis_iter + 1):
+        # Phase 1 (axis convergence): run unregularised full-span blade fit so axis alignment
+        # is independent of blade-fit Changes B/C. Phase 2 (locked axis): apply B/C once.
+        _final_bc = (it == n_axis_iter) or _axis_converged
         d = _faces(mesh, F)
         r, th, z, nr, nt, nz = (d[k] for k in ("r", "th", "z", "nr", "nt", "nz"))
         R = finfo["rim_radius"]
@@ -1001,13 +1007,14 @@ def analyse(mesh, n_axis_iter=6, log=print, diag_dir=None):
         # the exit rim), extended linearly from there
         # Change C: fit camber above the root fillet band (v >= 0.25) with regularized budget (0.15 mm)
         # inside the fit so streamwise p-ripples near the hub do not pinch rolling-ball root fillets.
-        j0 = int(np.searchsorted(vc, 0.25))
+        j0 = int(np.searchsorted(vc, 0.25 if _final_bc else 0.12))
         if j0 >= nV - 4:
             j0 = int(np.searchsorted(vc, 0.12))
         i0, i1 = 2, nP - 2
         r_m = float(np.median(r[kb]))
+        _cam_budget = 0.15 if _final_bc else 0.02
         cam = RectBivariateSpline(pc[i0:i1], vc[j0:], U[i0:i1, j0:], kx=3, ky=3,
-                                  s=(i1 - i0) * (nV - j0) * (0.15 / r_m) ** 2)
+                                  s=(i1 - i0) * (nV - j0) * (_cam_budget / r_m) ** 2)
         camx = _CamberExt(cam, (pc[i0], vc[j0]), (pc[i1 - 1], vc[-1]), lin=(True, True, False, True))
         thc = camx(p, v)
         dl = np.angle(np.exp(1j * N * (th[kb] - thc))) / N
@@ -1032,7 +1039,7 @@ def analyse(mesh, n_axis_iter=6, log=print, diag_dir=None):
                     continue
                 if float(np.median(np.abs(dl[bm]) * r[kb][bm])) - hw_mid > 0.12:
                     r_root_est = float(h0 + 0.2)
-        if r_root_est >= 0.4:
+        if r_root_est >= 0.4 and _final_bc:
             root_cut = np.minimum(1.5 * r_root_est, 0.50 * L_span_k)
             inner = (p > 0.03) & (p < 0.97) & (v > 0.0) & (v < 0.92) & (hh_k >= root_cut) & (np.abs(nt[kb]) > 0.5)
             v0_fit = float(np.percentile(v[inner], 2)) if int(inner.sum()) >= 100 else 0.0
@@ -1046,7 +1053,7 @@ def analyse(mesh, n_axis_iter=6, log=print, diag_dir=None):
             inner = (p > 0.03) & (p < 0.97) & (v > 0.0) & (v < 0.92)
             fits, fstats = _fit_sides(p, v, dl, side, r[kb], inner, diag_dir=diag_dir, capture_tag=f"pass{it}")
         log(f"[impeller] pass {it}: N={N} hub rms {hrms:.4f} shroud rms {srms:.4f} z_le {z_le:.3f} r_te {r_te:.3f} sides {fstats}")
-        if it == n_axis_iter:
+        if _final_bc:
             break
         # axis correction from the blades' tangential residuals (a blade pattern is exactly N-fold about
         # the true axis; an offset/tilted axis shows as a once-around tangential shift)
@@ -1059,15 +1066,36 @@ def analyse(mesh, n_axis_iter=6, log=print, diag_dir=None):
             rows.append(np.c_[et, et * z[kb][m][:, None]][ok]); rhs.append(res[ok])
         X = np.vstack(rows); y = np.concatenate(rhs)
         sol = np.linalg.lstsq(X, y, rcond=None)[0]
-        c0, al = 0.8 * sol[:2], 0.8 * sol[2:]     # damped: the camber map moves with the axis
-        info["axis_corrections"].append({"shift_mm": [round(float(x), 4) for x in c0],
-                                         "tilt_mrad": [round(1e3 * float(x), 4) for x in al]})
+        _raw_shift = float(np.hypot(*sol[:2]))
+        _raw_tilt = float(np.hypot(*sol[2:]))
+        _raw_rim = _raw_tilt * float(r_te)
+        _raw_total = _raw_shift + _raw_rim
+        c0, al = _axis_damp * sol[:2], _axis_damp * sol[2:]  # damped: the camber map moves with the axis
+        info["axis_corrections"].append({
+            "shift_mm": [round(float(x), 4) for x in c0],
+            "tilt_mrad": [round(1e3 * float(x), 4) for x in al],
+            "raw_shift_mm": round(_raw_shift, 5),
+            "raw_rim_mm": round(_raw_rim, 5),
+            "raw_total_mm": round(_raw_total, 5),
+        })
         u = F.u + al[0] * F.e1 + al[1] * F.e2; u /= np.linalg.norm(u)
         a0 = F.a0 + c0[0] * F.e1 + c0[1] * F.e2
         e1, e2 = _basis(u)
         F = Frame(a0, u, e1, e2)
-        if np.hypot(*c0) < 0.003 and np.hypot(*al) < 2e-5:
-            break
+        if _raw_total < _axis_tol_mm:
+            _axis_converged = True
+    _last_ac = info["axis_corrections"][-1] if info["axis_corrections"] else {}
+    info["axis_convergence"] = {
+        "converged": bool(_axis_converged),
+        "iterations": int(len(info["axis_corrections"])),
+        "origin_residual_mm": _last_ac.get("raw_shift_mm"),
+        "rim_residual_mm": _last_ac.get("raw_rim_mm"),
+        "total_residual_mm": _last_ac.get("raw_total_mm"),
+        "rim_radius_mm": round(float(r_te), 4),
+        "damping": float(_axis_damp),
+        "threshold_mm": float(_axis_tol_mm),
+        "decoupled_from_blade_bc": True,
+    }
     spec = Spec(frame=F, N=N, hub=H, shroud=Sh, hub_spline=hsp, shroud_spline=ssp, hub_t=(T.min(), T.max()),
                 z_le=z_le, r_te=r_te, camber=camx, sides=fits)
     # leading-edge round in the eye plane: blade half-width vs depth below the LE plane
@@ -2593,12 +2621,17 @@ def _build_rolling_ball_filleted_blade(spec: Spec, R: float, env, F: Frame, z_te
             rho_clamped = min(rho_raw, 0.85 * half_t_le)
             if rho_clamped > 0.05:
                 _z_top_fn = (lambda r_: _eval_z_top(spec, r_)) if _has_top else None
+                _orig_p = upper_grids[1][:, 1:, :].copy()
+                _orig_m = upper_grids[-1][:, 1:, :].copy()
                 out_p, out_m, _ = _apply_le_round_and_thickness_cyl(
-                    upper_grids[1][:, 1:, :].copy(), upper_grids[-1][:, 1:, :].copy(),
+                    _orig_p.copy(), _orig_m.copy(),
                     F, spec.z_le, rho_clamped, True, 0.3 * 2.0 * half_t_le, z_top_fn=_z_top_fn,
                 )
-                upper_grids[1][:, 1:, :] = out_p
-                upper_grids[-1][:, 1:, :] = out_m
+                _nj = out_p.shape[1]
+                _ramp = np.clip(np.arange(1, _nj + 1, dtype=float) / 5.0, 0.0, 1.0)
+                _w_le = (_ramp * _ramp * (3.0 - 2.0 * _ramp))[None, :, None]
+                upper_grids[1][:, 1:, :] = _orig_p + _w_le * (out_p - _orig_p)
+                upper_grids[-1][:, 1:, :] = _orig_m + _w_le * (out_m - _orig_m)
                 le_diag = {"ok": True, "method": "sheet_round_clamped", "rho": round(rho_clamped, 4),
                            "rho_estimated": round(rho_raw, 4), "half_t_le": round(half_t_le, 4)}
 

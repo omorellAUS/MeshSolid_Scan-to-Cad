@@ -324,6 +324,13 @@ def run_impeller(mesh, rep, pr, tol, accept_rms, accept_p95, out_step=None, devi
         write_step(shape, out_step); rep["step"] = str(out_step); rep["status"] = "ok"
         rep["end_reason"] = "ok"
         _log_impeller(rep, "step_write", _t)
+        try:
+            from .occ_util import volume as _occ_volume
+            from .solid_check import verify_step_readback
+            _pre_vol = float(_occ_volume(shape))
+            rep["step_readback"] = verify_step_readback(out_step, expected_volume=_pre_vol)
+        except Exception as _e:  # noqa: BLE001
+            rep["step_readback"] = {"readback_ok": False, "error": f"{type(_e).__name__}: {_e}"}
     elif not accepted:
         rep["status"] = "failed"
         rep["end_reason"] = "rejected_by_gate"
