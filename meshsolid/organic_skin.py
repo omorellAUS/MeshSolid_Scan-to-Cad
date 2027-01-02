@@ -30,10 +30,25 @@ ORGANIC_MAX_PLANAR_PATCH_FRAC = 0.35
 ORGANIC_MAX_TOP3_NORMAL_FRAC = 0.25
 ORGANIC_MIN_DOUBLY_CURVED_FRAC = 0.35
 ORGANIC_MIN_SMOOTH_AREA_FRAC = 0.65
+# Noise-robust machined/revolved/prismatic guards (measured across bearings, seals,
+# keyway shafts, stepped shafts, pipe elbow, rotated noisy boxes, STAGE3, LIGHT_BRACKET
+# vs shoe_last_v2, shoe_last_single, and deformed ellipsoid):
+ORGANIC_MAX_ANALYTIC_PLANE_CYL_FRAC = 0.25
+ORGANIC_MAX_REVOLVED_FRAC = 0.85
+ORGANIC_MAX_TOP3_ANTIPODAL_FRAC = 0.55
 
 _COPLANAR_DEG = 1.5
 _SHARP_VERTEX_DEG = 25.0
 _DOUBLY_CURVED_K_DIM = 0.15
+_SMOOTH_COMP_DEG = 25.0
+_PLANAR_COMP_RES = 0.985
+_CYL_COMP_SV_MIN = 0.08
+_ANTIPODAL_CONE_DEG = 10.0
+
+_RAY_DEFAULT_MAX_RAYS = 153_600  # 6*160*160: the default fine grid is never reduced
+_RAY_MAX_BATCH_WORK = 2_500_000
+_RAY_MAX_BATCH_SIZE = 512
+_RAY_MIN_BATCH_SIZE = 16
 
 
 def organic_signals(mesh) -> dict:
@@ -108,6 +123,94 @@ def organic_signals(mesh) -> dict:
         smooth_area_frac = 0.0
         doubly_curved_frac = 0.0
 
+    # 4. Noise-robust sharp-crease-bounded planar + cylindrical component coverage
+    # Partition faces across edges with dihedral <= 25 deg; on noisy machined scans,
+    # scan jitter on a flat plane or cylinder is ~2-8 deg while machined creases are >=30 deg.
+    sharp_bounded_planar_frac = 0.0
+    sharp_bounded_cyl_frac = 0.0
+    if nF:
+        p_sm = np.arange(nF, dtype=int)
+
+        def _find_sm(x: int) -> int:
+            while p_sm[x] != x:
+                p_sm[x] = p_sm[p_sm[x]]
+                x = p_sm[x]
+            return x
+
+        if len(adj):
+            for a, b in adj[ang <= np.radians(_SMOOTH_COMP_DEG)]:
+                ra, rb = _find_sm(int(a)), _find_sm(int(b))
+                if ra != rb:
+                    p_sm[ra] = rb
+        for i in range(nF):
+            p_sm[i] = _find_sm(i)
+        comps: dict[int, list[int]] = {}
+        for i in range(nF):
+            comps.setdefault(int(p_sm[i]), []).append(i)
+        flat_area = 0.0
+        cyl_area = 0.0
+        for idxs in comps.values():
+            idx = np.asarray(idxs, dtype=int)
+            ca = float(area[idx].sum())
+            if ca < 0.01 * tot_area:
+                continue
+            nv = (fn[idx] * area[idx, None]).sum(axis=0)
+            res = float(np.linalg.norm(nv) / ca)
+            if res >= _PLANAR_COMP_RES:
+                flat_area += ca
+            else:
+                wn = fn[idx] * np.sqrt(area[idx, None] / ca)
+                sv = np.linalg.svd(wn, compute_uv=False)
+                if len(sv) >= 3 and float(sv[2]) < _CYL_COMP_SV_MIN:
+                    cyl_area += ca
+        sharp_bounded_planar_frac = float(flat_area / tot_area)
+        sharp_bounded_cyl_frac = float(cyl_area / tot_area)
+    analytic_plane_cyl_frac = sharp_bounded_planar_frac + sharp_bounded_cyl_frac
+
+    # 5. Noise-robust top-3 antipodal 10-deg normal cones (catches noisy/filleted boxes & brackets)
+    top3_antipodal_10deg_frac = 0.0
+    if nF:
+        rem = np.ones(nF, dtype=bool)
+        cos_cone = float(np.cos(np.radians(_ANTIPODAL_CONE_DEG)))
+        for _ in range(3):
+            if not np.any(rem):
+                break
+            qr = np.round(fn[rem] * 6.0).astype(int)
+            uq, inv_r = np.unique(qr, axis=0, return_inverse=True)
+            ba = np.bincount(inv_r, weights=area[rem])
+            best_d = uq[int(np.argmax(ba))].astype(float)
+            dn = float(np.linalg.norm(best_d))
+            if dn < 1e-9:
+                break
+            best_d /= dn
+            hit = rem & (np.abs(fn @ best_d) >= cos_cone)
+            top3_antipodal_10deg_frac += float(area[hit].sum() / tot_area)
+            rem &= ~hit
+
+    # 6. Global axisymmetry / surface-of-revolution meridional area fraction
+    # Catches turned/revolved parts (bearings, seals, shafts, keyways, pulleys) even without sharp creases.
+    revolved_area_frac = 0.0
+    if nF:
+        centers = np.asarray(mesh.triangles_center, float)
+        ctr = np.average(centers, axis=0, weights=area)
+        rel_c = centers - ctr[None, :]
+        _, _, vt_c = np.linalg.svd(rel_c, full_matrices=False)
+        _, _, vt_n = np.linalg.svd(fn * np.sqrt(area[:, None]), full_matrices=False)
+        cand_axes = list(vt_c) + list(vt_n) + list(np.eye(3))
+        for u in cand_axes:
+            un = float(np.linalg.norm(u))
+            if un < 1e-9:
+                continue
+            u = u / un
+            r_vec = rel_c - np.outer(rel_c @ u, u)
+            rn = np.linalg.norm(r_vec, axis=1)
+            r_hat = r_vec / np.maximum(rn[:, None], 1e-9)
+            tang = np.cross(u[None, :], r_hat)
+            meridional = (rn < 1e-6) | (np.abs(fn @ u) > 0.92) | (np.abs(np.sum(fn * tang, axis=1)) < 0.15)
+            frac = float(area[meridional].sum() / tot_area)
+            if frac > revolved_area_frac:
+                revolved_area_frac = frac
+
     return {
         "faces": nF,
         "watertight": wt,
@@ -116,6 +219,11 @@ def organic_signals(mesh) -> dict:
         "top3_normal_area_frac": round(top3_normal_frac, 4),
         "smooth_doubly_curved_area_frac": round(doubly_curved_frac, 4),
         "smooth_area_frac": round(smooth_area_frac, 4),
+        "sharp_bounded_planar_frac": round(sharp_bounded_planar_frac, 4),
+        "sharp_bounded_cylindrical_frac": round(sharp_bounded_cyl_frac, 4),
+        "analytic_plane_cyl_frac": round(analytic_plane_cyl_frac, 4),
+        "top3_antipodal_10deg_frac": round(top3_antipodal_10deg_frac, 4),
+        "revolved_area_frac": round(revolved_area_frac, 4),
         "seconds": round(time.time() - t0, 4),
     }
 
@@ -135,6 +243,9 @@ def should_route_organic(mesh, route_mode: str = "auto") -> tuple[bool, dict]:
         "max_top3_normal_area_frac": ORGANIC_MAX_TOP3_NORMAL_FRAC,
         "min_smooth_doubly_curved_area_frac": ORGANIC_MIN_DOUBLY_CURVED_FRAC,
         "min_smooth_area_frac": ORGANIC_MIN_SMOOTH_AREA_FRAC,
+        "max_analytic_plane_cyl_frac": ORGANIC_MAX_ANALYTIC_PLANE_CYL_FRAC,
+        "max_revolved_area_frac": ORGANIC_MAX_REVOLVED_FRAC,
+        "max_top3_antipodal_10deg_frac": ORGANIC_MAX_TOP3_ANTIPODAL_FRAC,
     }
     if mode == "analytic":
         return False, {"mode": mode, "routed": False, "reason": "forced_analytic", "signals": sig, "thresholds": thresholds}
@@ -148,6 +259,9 @@ def should_route_organic(mesh, route_mode: str = "auto") -> tuple[bool, dict]:
         "low_top3_normals": sig["top3_normal_area_frac"] < ORGANIC_MAX_TOP3_NORMAL_FRAC,
         "high_doubly_curved": sig["smooth_doubly_curved_area_frac"] >= ORGANIC_MIN_DOUBLY_CURVED_FRAC,
         "high_smooth_area": sig["smooth_area_frac"] >= ORGANIC_MIN_SMOOTH_AREA_FRAC,
+        "low_analytic_plane_cyl": sig["analytic_plane_cyl_frac"] < ORGANIC_MAX_ANALYTIC_PLANE_CYL_FRAC,
+        "not_revolved": sig["revolved_area_frac"] < ORGANIC_MAX_REVOLVED_FRAC,
+        "low_antipodal_normals": sig["top3_antipodal_10deg_frac"] < ORGANIC_MAX_TOP3_ANTIPODAL_FRAC,
     }
     routed = all(checks.values())
     failed = [k for k, ok in checks.items() if not ok]
@@ -372,10 +486,25 @@ def _build_revolved_bore_solid(bore: dict):
     return BRepPrimAPI_MakeRevol(face, rev_ax, 2.0 * np.pi).Shape()
 
 
-def _ray_sample_outer_shell(mesh, origin, Vt, half, grid_n: int, is_bore_face: np.ndarray | None,
-                            batch_size: int = 4000):
-    """Chunked outward ray cast on the 6 equiangular cube-sphere faces (low peak RSS)."""
+def _ray_sample_outer_shell(
+    mesh, origin, Vt, half, grid_n: int,
+    is_bore_face: np.ndarray | None = None,
+    batch_size: int = 4000,
+    max_rays: int = _RAY_DEFAULT_MAX_RAYS,
+):
+    """Cast up to max_rays (6*grid_n*grid_n) rays from origin and keep farthest outward hit per ray.
+
+    Chunks ray queries adaptively by face count so trimesh's pure-Python ray_triangle backend
+    stays within bounded memory even on dense meshes.
+    """
     fn = np.asarray(mesh.face_normals, float)
+    if max_rays and max_rays > 0 and 6 * grid_n * grid_n > int(max_rays):
+        grid_n = max(4, int(np.floor(np.sqrt(int(max_rays) / 6.0))))
+    n_faces = max(int(len(mesh.faces)), 1)
+    eff_batch = max(
+        _RAY_MIN_BATCH_SIZE,
+        min(int(batch_size), _RAY_MAX_BATCH_SIZE, max(_RAY_MIN_BATCH_SIZE, _RAY_MAX_BATCH_WORK // n_faces)),
+    )
     ug = np.linspace(0.0, 1.0, grid_n)
     uu, vv = np.meshgrid(ug, ug, indexing="ij")
     aa = np.tan(0.25 * np.pi * (2.0 * uu - 1.0))
@@ -396,20 +525,23 @@ def _ray_sample_outer_shell(mesh, origin, Vt, half, grid_n: int, is_bore_face: n
 
     best_pt = np.zeros((len(all_dirs), 3), float)
     best_dist = np.full(len(all_dirs), -1.0, float)
-    for s0 in range(0, len(all_dirs), batch_size):
-        s1 = min(s0 + batch_size, len(all_dirs))
+    for s0 in range(0, len(all_dirs), eff_batch):
+        s1 = min(s0 + eff_batch, len(all_dirs))
         dirs_b = all_dirs[s0:s1]
         locs, idx_ray, idx_tri = mesh.ray.intersects_location(
             np.broadcast_to(origin, dirs_b.shape), dirs_b)
         if len(locs) == 0:
+            del locs, idx_ray, idx_tri
             continue
         ok = np.sum(fn[idx_tri] * dirs_b[idx_ray], axis=1) > 0.05
         if is_bore_face is not None:
             ok &= ~is_bore_face[idx_tri]
         if not np.any(ok):
+            del locs, idx_ray, idx_tri
             continue
         ir = idx_ray[ok] + s0
         lo = locs[ok]
+        del locs, idx_ray, idx_tri
         ds = np.linalg.norm(lo - origin[None, :], axis=1)
         order = np.argsort(ds)
         ir = ir[order]

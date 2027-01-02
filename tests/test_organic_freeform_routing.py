@@ -108,3 +108,81 @@ def test_build_organic_skin_deformed_ellipsoid_valid_solid_and_step(tmp_path):
     assert rb["n_solids"] == 1
     assert rb["wrong_way_wires"] == 0
     assert rb["volume_drift_frac"] < 1e-3
+
+
+def test_organic_routing_rejects_machined_and_revolved_parts():
+    """Machined, revolved, tubular, and noisy prismatic parts must not route to organic skin."""
+    from meshsolid import synthetic as S, synthetic_bearings as SB, synthetic_keys as SK
+
+    cases = [
+        ("bearing_6205_2z", SB.part("bearing_6205_2z")[0]),
+        ("bearing_nu205_open", SB.part("bearing_nu205_open")[0]),
+        ("keyway_din_40", SK.part("shaft_din_40")[0]),
+        ("pipe_elbow_scan", S.to_scan(S.pipe_elbow()[0], noise=0.02, seed=1)),
+        ("stepped_shaft_scan", S.to_scan(S.stepped_shaft()[0], edge=1.0, noise=0.02, seed=1)),
+        ("box_with_hole_scan", S.to_scan(S.box_with_hole(L=37.3, W=22.6, H=14.2, D=7.4, cx=12.1, cy=9.7)[0], edge=1.0, noise=0.02, seed=0)),
+    ]
+    for name, mesh in cases:
+        routed, info = should_route_organic(mesh, "auto")
+        assert routed is False, f"{name} falsely routed organic: {info['signals']}"
+        assert info["reason"].startswith("not_organic:")
+
+
+def test_organic_routing_accepts_shoe_last_scan_if_present():
+    from pathlib import Path
+
+    scan = Path("/workspace/lb/shoe_last/v2/shoe_last_v2.stl")
+    if not scan.exists():
+        pytest.skip("shoe_last_v2.stl not present on this machine")
+    mesh = trimesh.load(str(scan), force="mesh")
+    routed, info = should_route_organic(mesh, "auto")
+    assert routed is True, f"shoe_last_v2 failed organic gate: {info}"
+    assert info["reason"] == "organic_signals_matched"
+
+
+def test_ray_sample_outer_shell_chunks_bounded_and_matches_reference():
+    from meshsolid.organic_skin import _ray_sample_outer_shell
+
+    m = _make_deformed_ellipsoid(subdivisions=3)
+    V = np.asarray(m.vertices, float)
+    origin = V.mean(axis=0)
+    _, _, Vt = np.linalg.svd(V - origin, full_matrices=False)
+    half = 0.5 * np.ptp(V - origin, axis=0)
+
+    p1, f1, u1, v1, h1 = _ray_sample_outer_shell(m, origin, Vt, half, grid_n=16, batch_size=32)
+    p2, f2, u2, v2, h2 = _ray_sample_outer_shell(m, origin, Vt, half, grid_n=16, batch_size=4000)
+    assert h1 == pytest.approx(h2)
+    assert np.array_equal(f1, f2)
+    assert np.allclose(p1, p2, atol=1e-12)
+
+    # max_rays clamps grid_n cleanly when a huge grid is requested
+    p_cap, _, _, _, _ = _ray_sample_outer_shell(m, origin, Vt, half, grid_n=200, max_rays=600)
+    assert len(p_cap) <= 600
+
+
+def test_organic_path_calls_step_feature_report_once(tmp_path, monkeypatch):
+    from meshsolid import pipeline
+    from meshsolid.pipeline import Params
+
+    m = _make_deformed_ellipsoid(subdivisions=4)
+    stl_path = tmp_path / "ellip.stl"
+    step_path = tmp_path / "ellip.step"
+    m.export(str(stl_path))
+
+    calls = []
+    real_report = pipeline._report_step_features
+
+    def spy_report(rep, out_step):
+        calls.append(str(out_step))
+        return real_report(rep, out_step)
+
+    monkeypatch.setattr(pipeline, "_report_step_features", spy_report)
+    rep, shape, _, _, _ = pipeline.run(
+        str(stl_path),
+        out_step=str(step_path),
+        params=Params(route="freeform", accuracy="printed"),
+    )
+    assert rep["status"] == "ok", f"organic pipeline failed: {rep.get('failure')}"
+    assert shape is not None
+    assert len(calls) == 1
+    assert "step_features" in rep
