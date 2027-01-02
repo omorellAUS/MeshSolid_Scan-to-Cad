@@ -171,3 +171,53 @@ def test_end_to_end_impeller_build_populates_211_telemetry_and_keeps_crease_deno
     assert "applied" in info["nose_cone_fillet"]
     assert isinstance(info.get("te_trim"), dict)
     assert info["te_trim"]["r_outer"] == pytest.approx(40.0, abs=1e-3)
+
+
+def test_blade_slab_sheet_round_applies_regularization_and_bounds_poles():
+    """The final sheet_round blade surface path (le_rho + le_apply=True) must still apply
+    curvature regularization (not skip it), keep smoothing_applied=False, preserve the LE
+    round volume reduction, and keep B-spline pole counts well below the raw 79x33 grid."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from scipy.interpolate import RectBivariateSpline
+
+    from scipy.interpolate import UnivariateSpline
+
+    sp = _make_synthetic_spec()
+    # Align shroud LE to the same eye plane z_le=20 as hub LE (as on real radial impellers)
+    t0, t1 = 14.0 - 20.0, 40.0 - 10.0
+    s0, s1 = 14.0 + 20.0, 40.0 + 10.0
+    xs = [min(t0, t1) - 5.0, max(t0, t1) + 5.0]
+    ys = [s0 + (s1 - s0) / (t1 - t0) * (x - t0) for x in xs]
+    us = UnivariateSpline(xs, ys, k=1, s=0)
+    sp.shroud = I.MerCurve(I._Ext1(lambda x, nu=0: us(x, nu), min(t0, t1), max(t0, t1)), min(t0, t1), max(t0, t1))
+
+    pp = np.linspace(0.0, 1.0, 25)
+    vv = np.linspace(0.0, 1.0, 15)
+    PP, VV = np.meshgrid(pp, vv, indexing="ij")
+    ripple = 0.0012 * np.sin(2.0 * np.pi * 6.0 * PP) * (0.4 + 0.6 * np.sin(np.pi * VV))
+    sp.sides = {
+        1: I._Ext2(RectBivariateSpline(pp, vv, 0.05 + ripple, kx=3, ky=3)),
+        -1: I._Ext2(RectBivariateSpline(pp, vv, -0.05 + ripple, kx=3, ky=3)),
+    }
+
+    reg_sharp: dict = {}
+    sol_sharp, _ = I.blade_slab(sp, le_rho=0.6, le_apply=False, surf_tol=6e-3, regularize=True, reg_info=reg_sharp)
+    reg_round: dict = {}
+    sol_round, grids_round = I.blade_slab(sp, le_rho=0.6, le_apply=True, surf_tol=6e-3, regularize=True, reg_info=reg_round)
+    unreg_info: dict = {}
+    _, _ = I.blade_slab(sp, le_rho=0.6, le_apply=True, surf_tol=6e-3, regularize=False, reg_info=unreg_info)
+
+    assert reg_round["enabled"] is True
+    assert reg_round["regularized"] is True
+    assert reg_round["le_round_applied"] is True
+    assert reg_round["smoothing_applied"] is False
+    assert reg_round["curvature_sign_reversals_after"] < reg_round["curvature_sign_reversals_before"]
+    assert BRepCheck_Analyzer(sol_round).IsValid()
+    assert _count_free_edges(sol_round) == 0
+    assert I.U_volume(sol_round) < I.U_volume(sol_sharp)
+
+    pu, pv = reg_round["surface_poles"]["plus"]
+    raw_u, raw_v = grids_round[1].shape[:2]
+    assert pv <= 15
+    assert pu * pv < 0.6 * raw_u * raw_v
+    assert pu * pv < unreg_info["surface_poles"]["plus"][0] * unreg_info["surface_poles"]["plus"][1]
