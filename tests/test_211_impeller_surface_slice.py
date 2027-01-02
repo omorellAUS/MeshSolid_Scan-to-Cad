@@ -252,3 +252,154 @@ def test_simplify_boundary_curves_reduces_dense_bspline_edges_and_preserves_soli
     rb = U.read_step(step_path)
     assert assess_shape(rb)["valid_solid"] is True
     assert _count_free_edges(rb) == 0
+
+
+def test_inducer_raised_top_and_uniform_root_fillet_no_eye_plane_slivers():
+    """Raised inducer blade top landing on the revolved nose + uniform constant-radius root fillet
+    produces a valid closed solid with 0 tiny edges (<0.1 mm) and 0 small eye-plane slivers (<1 mm2)."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GCPnts import GCPnts_AbscissaPoint
+    from OCP.GeomAbs import GeomAbs_Plane
+    from OCP.GProp import GProp_GProps
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    from scipy.interpolate import RectBivariateSpline, UnivariateSpline
+    sp = _make_synthetic_spec()
+    # Align shroud LE to z_le=20.0 and shift camber off the theta=0 revolution seam
+    t0, t1 = 14.0 - 20.0, 40.0 - 10.0
+    s0, s1 = 14.0 + 20.0, 40.0 + 10.0
+    xs = [min(t0, t1) - 5.0, max(t0, t1) + 5.0]
+    ys = [s0 + (s1 - s0) / (t1 - t0) * (x - t0) for x in xs]
+    us = UnivariateSpline(xs, ys, k=1, s=0)
+    sp.shroud = I.MerCurve(I._Ext1(lambda x, nu=0: us(x, nu), min(t0, t1), max(t0, t1)), min(t0, t1), max(t0, t1))
+    pp = np.linspace(0.0, 1.0, 8); vv = np.linspace(0.0, 1.0, 6)
+    sp.camber = I._Ext2(RectBivariateSpline(pp, vv, np.full((8, 6), 0.2), kx=3, ky=3))
+    sp.eye = {"z_front": 22.5, "r_cyl": None, "kind": "front_face"}
+    # Raised blade top rising smoothly from z_le=20.0 at r=14 to z=21.2 inside the nose at r=8.5
+    sp.le_top_rz = np.array([[14.0, 20.0], [12.0, 20.15], [10.5, 20.6], [8.5, 21.2]])
+
+    shape, info = I.build(sp, 6.0, z_front=22.5, log=lambda *a: None, nose_fillet=True)
+    assert info["valid_solid"] is True
+    assert _count_free_edges(shape) == 0
+    rf = info["root_fillet"]
+    assert rf["edges_selected"] >= 2 * sp.N
+    assert rf["applied"] is True
+    assert rf["structural_defect"] is False
+    assert rf["radius_mm"] is not None and rf["radius_mm"] > 0.0
+
+    # Verify 0 tiny edges (<0.1 mm) and 0 small eye-plane slivers (<1.0 mm2)
+    tiny_edges = 0
+    ex_e = TopExp_Explorer(shape, TopAbs_EDGE)
+    while ex_e.More():
+        e = TopoDS.Edge(ex_e.Current()); ex_e.Next()
+        if BRep_Tool.Degenerated_s(e):
+            continue
+        if float(GCPnts_AbscissaPoint.Length_s(BRepAdaptor_Curve(e))) < 0.1:
+            tiny_edges += 1
+    assert tiny_edges == 0
+
+    small_planes = 0
+    ex_f = TopExp_Explorer(shape, TopAbs_FACE)
+    while ex_f.More():
+        f = TopoDS.Face(ex_f.Current()); ex_f.Next()
+        if BRepAdaptor_Surface(f).GetType() == GeomAbs_Plane:
+            gp = GProp_GProps(); BRepGProp.SurfaceProperties_s(f, gp)
+            if gp.Mass() < 1.0:
+                small_planes += 1
+    assert small_planes == 0
+
+
+def test_root_fillet_radius_derived_from_input_and_defect_flagged_on_failure(monkeypatch):
+    """Root fillet radius is derived from input geometry (never hard-coded) and a failed fillet
+    is explicitly flagged as structural_defect=True rather than silently shipped sharp."""
+    from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
+    from scipy.interpolate import RectBivariateSpline
+
+    # Two synthetic impellers with different blade thicknesses produce different derived fallback radii
+    sp_thin = _make_synthetic_spec()
+    pp = np.linspace(0.0, 1.0, 8); vv = np.linspace(0.0, 1.0, 6)
+    sp_thin.sides = {
+        1: I._Ext2(RectBivariateSpline(pp, vv, np.full((8, 6), 0.015), kx=3, ky=3)),
+        -1: I._Ext2(RectBivariateSpline(pp, vv, np.full((8, 6), -0.015), kx=3, ky=3)),
+    }
+    sp_thick = _make_synthetic_spec()
+    sp_thick.sides = {
+        1: I._Ext2(RectBivariateSpline(pp, vv, np.full((8, 6), 0.06), kx=3, ky=3)),
+        -1: I._Ext2(RectBivariateSpline(pp, vv, np.full((8, 6), -0.06), kx=3, ky=3)),
+    }
+    sh_thin, _ = I.build(sp_thin, 8.0, log=lambda *a: None, nose_fillet=False)
+    sh_thick, _ = I.build(sp_thick, 8.0, log=lambda *a: None, nose_fillet=False)
+    _, inf_thin = I._fillet_hub_nose_cone_seam(sh_thin, sp_thin.frame, sp_thin, log=lambda *a: None)
+    _, inf_thick = I._fillet_hub_nose_cone_seam(sh_thick, sp_thick.frame, sp_thick, log=lambda *a: None)
+    assert inf_thin["measured_radius_mm"] != inf_thick["measured_radius_mm"]
+
+    # Forced failure must flag structural_defect=True and status=defect_root_fillet_failed
+    def _fail_build(self):
+        raise RuntimeError("forced fillet failure")
+
+    monkeypatch.setattr(BRepFilletAPI_MakeFillet, "Build", _fail_build)
+    out_sh, fail_inf = I._fillet_hub_nose_cone_seam(sh_thick, sp_thick.frame, sp_thick, log=lambda *a: None)
+    assert fail_inf["applied"] is False
+    assert fail_inf["structural_defect"] is True
+    assert fail_inf["status"] == "defect_root_fillet_failed"
+    assert assess_shape(out_sh)["valid_solid"] is True
+    assert _count_free_edges(out_sh) == 0
+
+
+def test_uniform_constant_radius_fillet_on_clean_hub_and_blades():
+    """Verify uniform constant-radius application on a clean cylindrical hub + 4 planar blades solid."""
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakeBox
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.gp import gp_Ax1, gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf
+
+    sp = _make_synthetic_spec()
+    cyl = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 10.0, 20.0).Shape()
+    cur_sh = cyl
+    for k in range(4):
+        bx = BRepPrimAPI_MakeBox(gp_Pnt(8.0, -1.0, 3.0), gp_Pnt(18.0, 1.0, 17.0)).Shape()
+        tr = gp_Trsf(); tr.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), k * np.pi / 2.0)
+        cur_sh = BRepAlgoAPI_Fuse(cur_sh, BRepBuilderAPI_Transform(bx, tr, True).Shape()).Shape()
+    sp_cyl = I.Spec(frame=sp.frame, N=4)
+    fil_sh, fil_inf = I._fillet_hub_nose_cone_seam(cur_sh, sp.frame, sp_cyl, radius_mm=0.5, log=lambda *a: None)
+    assert fil_inf["applied"] is True
+    assert fil_inf["structural_defect"] is False
+    assert fil_inf["radius_mm"] == 0.5
+    assert fil_inf["edges_filleted"] == 8
+    assert assess_shape(fil_sh)["valid_solid"] is True
+    assert _count_free_edges(fil_sh) == 0
+
+
+def test_write_step_precision_mode_greatest_and_readback_volume(tmp_path):
+    """write_step uses Greatest precision mode so STEP readback preserves pre-write volume."""
+    from OCP.Interface import Interface_Static
+    from meshsolid import occ_util as U
+    from meshsolid.solid_check import verify_step_readback
+
+    sp = _make_synthetic_spec()
+    shape, info = I.build(sp, 8.0, log=lambda *a: None, nose_fillet=False)
+    assert info["valid_solid"] is True
+    v_pre = float(U.volume(shape))
+    out_step = tmp_path / "imp_rt.step"
+    U.write_step(shape, out_step)
+    assert Interface_Static.IVal_s("write.precision.mode") == 1
+    rb = verify_step_readback(out_step, expected_volume=v_pre)
+    assert rb["readback_ok"] is True
+    assert rb["expected_volume_mm3"] == v_pre
+    assert rb["volume_drift_ok"] is True
+    assert rb["volume_drift_frac"] < 1e-3
+
+
+def test_impeller_run_populates_step_readback_volume_in_report():
+    """impeller_run records pre-write B-Rep volume via verify_step_readback so gate_wrap round_trip works."""
+    import inspect
+    from meshsolid import impeller_run as IR
+
+    src = inspect.getsource(IR.run_impeller)
+    assert "verify_step_readback" in src
+    assert 'rep["step_readback"]' in src
+    assert "expected_volume=_pre_vol" in src

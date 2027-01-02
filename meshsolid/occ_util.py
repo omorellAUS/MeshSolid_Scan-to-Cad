@@ -124,6 +124,11 @@ def count(shape, kind):
 
 
 def write_step(shape, path):
+    from OCP.Interface import Interface_Static
+    STEPControl_Writer()
+    # Use Greatest precision mode (1) so STEP uncertainty covers the actual max
+    # vertex/edge tolerance of sewn freeform faces and prevents readback re-trimming.
+    Interface_Static.SetIVal_s("write.precision.mode", 1)
     w = STEPControl_Writer()
     w.Transfer(shape, STEPControl_AsIs)
     if w.Write(str(path)) != IFSelect_RetDone:
